@@ -2982,7 +2982,22 @@ Type facts are *consumed* back into the graph by the typerecovery rules: the
 (RulePushPtr, RuleStructOffset0, RulePtrArith)`) materializes PTRADD/PTRSUB
 member access from pointer types, and `ruleaction_6.rs (RulePtraddUndo,
 RulePtrsubUndo)` in the main pool reverts them when the types they were built
-from degrade — the visible ping that the 7-pass ceiling exists to bound.
+from degrade — the visible ping that the 7-pass ceiling exists to bound. The
+ceiling bounds the types, not the evidence `RulePtrsubUndo` reads past them:
+it judges a PTRSUB by the constants and strides on its result's lone-reader
+chain (`getExtraOffset`), which runs on past the op the add tree rewrote. With
+the lattice frozen, `(p + q) - n` with both `p` and `q` typed as pointers to one
+structure had the tree build `PTRSUB(p, 0)` and the undo rule take it out on
+every pass of the main loop, for as long as the budget allowed. The add tree
+(`decompiler/crates/kuna-decomp/src/substrate/addtreestate.rs
+(AddTreeState::ptrsub_survives)`) therefore asks the undo rule's own walk,
+from the op's output, before it builds a subtype PTRSUB on a plain pointer to
+a structure or an array, and leaves the `INT_ADD` alone when the answer is
+that it would be removed; its own non-multiple coefficients are below the
+element size by construction, so the question is only ever decided by what
+lies downstream. A frame reference is not asked: the spacebase arm reads the
+local symbol map, which `restructure_varnode` rebuilds from these PTRSUBs
+between the two rules, so its build-time answer is not its undo-time answer.
 
 ### A rounding user op takes and returns a float (`kuna_roundingops.rs`)
 

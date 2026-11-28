@@ -675,12 +675,14 @@ impl<'a> AddTreeState<'a> {
         if !self.valid {
             return false;
         }
+        let mut distributed = false;
         while self.valid && self.distribute_op.is_some() {
             let dop = self.distribute_op.expect("apply: distribute_op");
             if !self.data.distribute_int_mult_add(dop).unwrap_or(false) {
                 self.valid = false;
                 break;
             }
+            distributed = true;
             let dop_in0 = self.op_in(dop, 0);
             let dop_in1 = self.op_in(dop, 1);
             self.data.collapse_int_mult_mult(dop_in0);
@@ -701,8 +703,53 @@ impl<'a> AddTreeState<'a> {
             // failure (not exercised by the pointer/array/struct corpus).
             return true;
         }
+        if self.is_subtype && !self.ptrsub_survives() {
+            return distributed;
+        }
         self.build_tree();
         true
+    }
+
+    /// Would `RulePtrsubUndo` keep the PTRSUB this tree is about to build?
+    ///
+    /// The undo rule judges a PTRSUB by its base type and by the constants and
+    /// strides on its result's lone-reader chain (`getExtraOffset`), which runs
+    /// on past this op; the tree only ever read its own operands. A stride at or
+    /// beyond the structure downstream (`(p + q) - n` with `p`, `q` both typed
+    /// `struct *`) had `RulePtrArith` build `PTRSUB(p, 0)` and `RulePtrsubUndo`
+    /// take it out again on every pass, so the main loop never settled. The
+    /// tree's own part of that chain is the constant `buildExtra` re-adds; its
+    /// non-multiple coefficients are below the element size by construction.
+    ///
+    /// Only a plain pointer to a structure or an array is asked: their answer
+    /// is a property of the type. A frame reference is judged against the
+    /// local symbol map, which `restructure_varnode` rebuilds from the very
+    /// PTRSUBs this tree builds, between the two rules.
+    fn ptrsub_survives(&self) -> bool {
+        if self.p_rel_type.is_some() {
+            return true;
+        }
+        let meta = self.base_type.get_metatype();
+        if meta != type_metatype::TYPE_STRUCT && meta != type_metatype::TYPE_ARRAY {
+            return true;
+        }
+        let base_out = match self.data.obank().get(self.base_op).and_then(|o| o.get_out()) {
+            Some(o) => o,
+            None => return true,
+        };
+        let (extra_down, multiplier) =
+            crate::p3_dataflow::ruleaction_6::RulePtrsubUndo::extra_offset_from(self.data, base_out);
+        let mut correct = self.correct;
+        for &vn in &self.nonmult {
+            if self.vn_is_constant(vn) {
+                correct = correct.wrapping_sub(self.vn_offset(vn));
+            }
+        }
+        correct &= self.ptrmask;
+        let re_added = if correct == 0 { 0 } else { uintb_negate(correct.wrapping_sub(1), self.ptrsize) };
+        let extra = (re_added as i64).wrapping_add(extra_down) & self.ptrmask as i64;
+        let extra = sign_extend(extra, 8 * self.ptrsize - 1);
+        self.data.is_ptrsub_matching_scope(&self.ct, self.offset as int8, extra, multiplier)
     }
 
     /// C++ `AddTreeState::buildTree()`.  Rewrite the ADD tree as a pointer
@@ -789,3 +836,6 @@ impl<'a> AddTreeState<'a> {
         self.data.op_destroy(self.base_op);
     }
 }
+
+#[cfg(test)]
+mod tests;

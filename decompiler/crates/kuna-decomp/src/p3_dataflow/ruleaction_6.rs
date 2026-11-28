@@ -367,9 +367,17 @@ impl RulePtrsubUndo {
     ///
     /// Read-only — fully transcribed.  Returns `(extra, multiplier)`.
     pub fn get_extra_offset(data: &Funcdata, op: OpId) -> (int8, int8) {
+        Self::extra_offset_from(data, out_vn(data, op))
+    }
+
+    /// The `getExtraOffset` walk from a Varnode: the constants and the biggest
+    /// multiplier on its lone-reader chain of INT_ADD / PTRSUB / PTRADD.
+    /// `AddTreeState` asks it about the op it is about to rewrite, so the
+    /// PTRSUB it builds is one this rule will keep.
+    pub fn extra_offset_from(data: &Funcdata, vn: VarnodeId) -> (int8, int8) {
         let mut extra: int8 = 0;
         let mut multiplier: int8 = 0;
-        let mut outvn = out_vn(data, op);
+        let mut outvn = vn;
         let mut cur = data.lone_descend(outvn);
         while let Some(curop) = cur {
             let opc = code(data, curop);
@@ -624,7 +632,6 @@ impl Rule for RulePtrsubUndo {
         if Self::preserve_thumb_funcptr(data, &read_facing, val, extra0, multiplier) {
             return 0;
         }
-
         set_opcode(data, op, OpCode::CPUI_INT_ADD);
         data.obank_mut()
             .get_mut(op)
