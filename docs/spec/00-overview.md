@@ -2449,8 +2449,8 @@ lowering) and applied by
 | `flow [<func>::]<addr> branch\|call\|callreturn\|return` | `override flow` | P2 flow-classification |
 | `callee [<func>::]<callsite> <name\|address>` | `override indirect` | P2 flow-classification |
 | `callproto [<func>::]<callsite> <C declaration>` | `override prototype` | P4 prototype-source |
-| `name [<func>::]<symbol> <newname>` | `rename` | P9 naming-policy |
-| `type [<func>::]<symbol> <C type>` | `retype` | P5 type-propagation |
+| `name [<func>::]<symbol\|slot> <newname>` | `rename` | P9 naming-policy |
+| `type [<func>::]<symbol\|slot> <C type>` | `retype` | P5 type-propagation |
 | `format [<func>::]<addr> hex\|dec\|oct\|bin\|char [<value>]` | `force constant` | P9 literal-format |
 | `isolate [<func>::]<symbol>` | `isolate` | P6 merge-aggressiveness |
 | `readonly <addr>+<size>` | `readonly` | P1 code-data-partition |
@@ -2538,7 +2538,15 @@ and decompiles again with the mutated local scope carried across as
 the function, so every run without one costs exactly what it did before. The
 script surface (`decompiler/crates/kuna-cli/src/decompile/script.rs (build_script_for_input)`)
 emits the same facts at the same three slots, with the same conditional second
-`decompile`.
+`decompile`. A `name`/`type` may state a parameter, by the name the first pass
+printed or by its 0-based slot (`type f::0 char *`; a `<symbol>` that is a
+decimal number is a position, which no C identifier can be —
+`assertsyntax::parameter_slot`, resolved against the local scope by
+`kuna_paramasserts::slot_name`; a slot no parameter fills is rejected). A
+parameter's storage is the prototype model's, so the directive rewrites the
+prototype's input and the second pass is seeded with the first pass's inputs
+as `mapped_params` (`assertions::carried_params`), not through the local-scope
+carry, which leaves parameters out.
 
 (kuna) **`callproto` states the prototype of one call instruction.** A
 `prototype` describes a function and reaches a call through the callee's symbol;

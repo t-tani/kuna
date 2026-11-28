@@ -41,6 +41,40 @@ fn startup_and_foreign_file_type_signatures_do_not_apply() {
 }
 
 #[test]
+fn a_signature_set_for_another_processor_is_foreign() {
+    use kuna_flirtsig::processor_id;
+    use object::Architecture;
+    let mut h = tiny_bytes();
+    h[7] = 12;
+    assert_eq!(foreign_processor(&h, processor_id(Architecture::Arm)), Some(12), "a MIPS set on an ARM program");
+    assert_eq!(foreign_processor(&h, processor_id(Architecture::Mips)), None, "its own processor");
+    assert_eq!(foreign_processor(&h, processor_id(Architecture::Mips64)), None, "one id per family");
+    assert_eq!(foreign_processor(&h, processor_id(Architecture::Avr)), None, "nothing to compare against");
+    assert_eq!(kuna_flirtsig::processor_name(12), "MIPS");
+    assert_eq!(kuna_flirtsig::processor_name(99), "processor 99");
+}
+
+#[test]
+fn a_target_from_an_engine_language_id_matches_the_object_reading() {
+    use kuna_flirtpat::Target;
+    use object::{Architecture, BinaryFormat};
+    let target = |id: &str| Target::for_language(id).unwrap_or_else(|| panic!("{id}"));
+    assert_eq!(
+        target("MIPS:BE:32:default:default"),
+        Target { architecture: Architecture::Mips, format: BinaryFormat::Elf, little_endian: false }
+    );
+    assert_eq!(
+        target("ARM:LE:32:v8"),
+        Target { architecture: Architecture::Arm, format: BinaryFormat::Elf, little_endian: true }
+    );
+    assert_eq!(target("x86:LE:64:default:gcc").architecture, Architecture::X86_64);
+    assert_eq!(target("x86:LE:32:default:windows").format, BinaryFormat::Pe);
+    assert_eq!(target("PowerPC:BE:64:default:default").architecture, Architecture::PowerPc64);
+    assert!(Target::for_language("Xtensa:LE:32:default").is_none(), "no signature processor id");
+    assert!(Target::for_language("x86").is_none(), "not a language id");
+}
+
+#[test]
 fn trie_crc_and_length_decide_the_match() {
     let s = tiny();
     let matcher = Matcher::new(&s, Endian::Little);

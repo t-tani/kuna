@@ -10,7 +10,7 @@
 //!   [`crate::loader::elf_plt::resolve_plt_imports`] (its internals are
 //!   untouched) and re-wraps each `PltSym` as an [`ImportSym`].
 //! - [`ElfFormat::const_ranges`] is `elf_plt::mips_got_const_ranges`, plus the
-//!   defined-address MIPS GOT slots of `kuna_mipsgot`.
+//!   defined-address MIPS GOT slots of `kuna_mipsgot` and a static link's `.got`.
 //!
 //! The existing ELF fixtures + the 675 datatests are the proof this is
 //! byte-identical (see the module doc on [`super`]).
@@ -138,13 +138,16 @@ impl ObjectFormat for ElfFormat {
         crate::loader::kuna_pltlocal::bind(file, &crate::loader::elf_plt::resolve_plt_imports(file, bytes))
     }
 
-    fn import_slots(&self, file: &object::File, _bytes: &[u8]) -> Vec<(u64, u64)> {
-        crate::loader::kuna_elfgotimports::slots(file)
+    fn import_slots(&self, file: &object::File, bytes: &[u8]) -> Vec<(u64, u64)> {
+        let mut slots = crate::loader::kuna_elfgotimports::slots(file, bytes);
+        slots.extend(crate::loader::kuna_ppc32_imports::bss_plt_slots(file));
+        slots
     }
 
     fn const_ranges(&self, file: &object::File, _bytes: &[u8]) -> Vec<(u64, u64)> {
         let mut ranges = crate::loader::elf_plt::mips_got_const_ranges(file);
         ranges.extend(crate::loader::kuna_mipsgot::const_ranges(file));
+        ranges.extend(crate::loader::kuna_mipsgot::static_got_range(file));
         ranges
     }
 

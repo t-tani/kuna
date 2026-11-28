@@ -103,7 +103,7 @@ impl Prior {
         translate: &dyn Translate,
         code_space: Rc<AddrSpace>,
     ) -> Vec<u64> {
-        let _probe = super::arm_gap_probe_scope(translate);
+        let _probe = super::gap_probe_scope(translate);
         let mut decoder = GapDecoder::new(translate, code_space, listing.exec_ranges());
         let known: BTreeSet<u64> = self.entries.union(found).copied().collect();
         self.entries

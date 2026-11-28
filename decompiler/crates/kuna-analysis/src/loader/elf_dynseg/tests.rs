@@ -100,3 +100,37 @@ fn non_elf_is_refused() {
     assert!(dynamic_imports(b"MZ\x90\x00not an elf at all........").is_none());
     assert!(exec_segments(b"MZ\x90\x00not an elf at all........").is_empty());
 }
+
+/// The segment reader lists the same dynamic symbols `object` reads from
+/// `.dynsym`, index for index, on a MIPS image (`DT_MIPS_SYMTABNO` bounds the
+/// table) and on `DT_GNU_HASH` x86-64 and PowerPC images (the chain walk does).
+#[test]
+fn dynamic_symbols_match_the_section_reader() {
+    use object::read::Object;
+    for name in ["mipsgot_gcc_be.so", "stripped_dynamic_x86_64", "return_hint_caller_ppc32.so"] {
+        let bytes = fixture(name);
+        let file = object::File::parse(&*bytes).expect("parses");
+        let expected: Vec<DynSym> = file.dynamic_symbols().filter_map(|s| DynSym::from_object(&s)).collect();
+        assert!(!expected.is_empty(), "{name}");
+        assert_eq!(dynamic_symbols(&bytes), expected, "{name}");
+    }
+}
+
+/// Without `PT_DYNAMIC` there are no symbols and no words to read; a hostile
+/// `DT_MIPS_SYMTABNO` reads no further than the file.
+#[test]
+fn dynamic_symbols_of_a_static_or_truncated_image_are_bounded() {
+    assert!(dynamic_symbols(&fixture("lazyfuncs_tail_mips32_be")).is_empty());
+    assert!(dynamic_tags(&fixture("lazyfuncs_tail_mips32_be")).is_none());
+    let bytes = fixture("mipsplt_gnu_be_sectionless");
+    let full = dynamic_symbols(&bytes);
+    assert_eq!(full.iter().map(|s| s.name.as_slice()).filter(|n| *n == b"baz").count(), 1);
+    let got = load_bytes_from(&bytes, 0x4105d0).expect("in the RW PT_LOAD");
+    assert!(got.len() >= 0x1c && got[8..12] == 0x400570u32.to_be_bytes(), "{got:x?}");
+    assert_eq!(&got[0x18..0x1c], &0x400510u32.to_be_bytes(), "baz's slot holds its stub");
+    assert!(load_bytes_from(&bytes, 0x500000).is_none());
+    for cut in (0..bytes.len()).step_by(97) {
+        let _ = dynamic_symbols(&bytes[..cut]);
+        let _ = load_bytes_from(&bytes[..cut], 0x4105e8);
+    }
+}

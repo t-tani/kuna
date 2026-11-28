@@ -19,8 +19,8 @@
 //!   prototype <func> <C declaration>       parse line extern    P4 prototype-source
 //!   param [<func>::]<i> <storage> <decl>   map param            P4 prototype-source
 //!   return [<func>::]<storage> <decl>      map return           P4 prototype-source
-//!   name [<func>::]<symbol> <newname>      rename               P9 naming-policy
-//!   type [<func>::]<symbol> <C type>       retype               P5 type-propagation
+//!   name [<func>::]<symbol|slot> <newname>  rename               P9 naming-policy
+//!   type [<func>::]<symbol|slot> <C type>   retype               P5 type-propagation
 //!   format [<func>::]<addr> <fmt> [<val>]  force constant       P9 literal-format
 //!   isolate [<func>::]<symbol>             isolate              P6 merge-aggressiveness
 //!   typedef <C declaration>                parse line           P5
@@ -80,6 +80,12 @@
 //!   [`apply_symbol_scoped`] runs on the first pass's `Funcdata` and the caller
 //!   decompiles a second time with the mutated scope carried across — the same
 //!   shape the console's `decompile` / `rename` / `decompile` sequence has.
+//!   A parameter is named like any local, or by its position: a `<symbol>` that
+//!   is a decimal number is the parameter in that 0-based slot (`type f::0
+//!   char *`), which a caller that knows the signature but not the names the
+//!   first pass gave can state.  A `name`/`type` on a parameter rewrites the
+//!   prototype's input, and the second pass is seeded with it through
+//!   [`carried_params`] rather than the local-scope carry.
 //!
 //! A directive that names no function binds to the function being decompiled.
 //! That is unambiguous for `kuna decompile`, which selects exactly one; on a
@@ -1356,12 +1362,14 @@ fn apply_one_symbol_scoped(
     let maxduplicates = kuna_decomp::kuna_dynamichashmax::MAX_DUPLICATES;
     match body {
         Body::Name { symbol, newname, .. } => {
-            Ok((crate::kuna_hightarget::apply_local(fd, symbol, newname, None, maxduplicates, Some(prog.arch()))?, None))
+            let symbol = symbol_or_slot(fd, symbol)?;
+            Ok((crate::kuna_hightarget::apply_local(fd, &symbol, newname, None, maxduplicates, Some(prog.arch()))?, None))
         }
         Body::Type { symbol, decl, .. } => {
+            let symbol = symbol_or_slot(fd, symbol)?;
             let (ct, newname) = crate::grammar::parse_type(decl, prog.arch().types(), data_org(prog))
                 .map_err(|e| e.explain().to_string())?;
-            let applied = crate::kuna_hightarget::apply_local(fd, symbol, &newname, Some(ct.clone()), maxduplicates, Some(prog.arch()))?;
+            let applied = crate::kuna_hightarget::apply_local(fd, &symbol, &newname, Some(ct.clone()), maxduplicates, Some(prog.arch()))?;
             Ok((applied, Some(ct)))
         }
         Body::Format { addr, format, value, .. } => {
@@ -1374,6 +1382,16 @@ fn apply_one_symbol_scoped(
             Ok((None, None))
         }
         _ => Err("internal: not a symbol-scoped directive".into()),
+    }
+}
+
+/// The local a `name`/`type` directive's `<symbol>` operand names: the
+/// parameter in that slot when the operand is a decimal position
+/// (`crate::assertsyntax::parameter_slot`), else the operand itself.
+fn symbol_or_slot(fd: &Funcdata, symbol: &str) -> Result<String, String> {
+    match crate::assertsyntax::parameter_slot(symbol) {
+        Some(slot) => crate::kuna_paramasserts::slot_name(fd, slot),
+        None => Ok(symbol.to_string()),
     }
 }
 
@@ -1644,6 +1662,18 @@ pub fn carried_symbols(fd: &Funcdata) -> Vec<(String, Rc<Datatype>, Address, uin
     let mut specs = crate::kuna_paramasserts::exclude_from_locals(fd, fd.mapped_symbol_specs());
     specs.retain(|(name, ..)| !renamed.contains(name));
     specs
+}
+
+/// The prototype inputs the second pass is seeded with (`mapped_params`): the
+/// `param` directives' `seeded` locks, replaced slot by slot with the first
+/// pass's prototype when a `name`/`type` directive touched a parameter — a
+/// parameter's storage is the model's, so it travels as a prototype input,
+/// not as a local-scope Symbol ([`carried_symbols`] leaves it out).
+pub fn carried_params(
+    fd: &Funcdata,
+    seeded: &[(int4, String, ParameterPieces)],
+) -> Vec<(int4, String, ParameterPieces)> {
+    crate::kuna_paramasserts::carried(fd, seeded)
 }
 
 /// The usepoint-scoped half of the same carry: the register-storage Symbols a

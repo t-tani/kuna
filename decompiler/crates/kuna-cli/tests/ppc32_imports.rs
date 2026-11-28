@@ -661,3 +661,33 @@ fn ppc32_default_unwind_retains_the_pc_read_body() {
     assert!(bodies.iter().any(|f| f["code"].as_str().is_some_and(|c| c.contains("return a0 * 3 +"))), "{out}");
     std::fs::remove_file(path).unwrap();
 }
+
+/// A BSS-PLT entry has no bytes in the file: the dynamic linker writes the stub.
+/// It stays a named function symbol (the call renders `__stack_chk_fail(`) but is
+/// an import slot, so the whole-binary run never reports it as an entry that
+/// failed to decompile, and selecting it by address is refused as an import.
+#[test]
+fn ppc32_bss_plt_entries_are_import_slots_not_bodies() {
+    for little in [false, true] {
+        let mut fixture = Fixture::new(Plt::Bss);
+        fixture.little = little;
+        let path = common::scratch_file("ppc32-bss-plt", "so");
+        std::fs::write(&path, fixture.bytes()).unwrap();
+        let (out, err, status) = common::run_kuna(&["decompile-all", path.to_str().unwrap(),
+            "--mode", "fast", "--json"]);
+        assert_eq!(status, 0, "{out}\n{err}");
+        let result: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let rows = result["functions"].as_array().unwrap();
+        assert!(rows.iter().all(|f| f["error"].is_null()), "little={little}: {out}");
+        assert!(!rows.iter().any(|f| f["address"] == 0x3048), "little={little}: the slot became a row: {out}");
+        assert!(
+            rows.iter().any(|f| f["code"].as_str().is_some_and(|c| c.contains("__stack_chk_fail("))),
+            "little={little}: the call still renders the import: {out}"
+        );
+        let (out, err, status) = common::run_kuna(&["decompile-all", path.to_str().unwrap(),
+            "--mode", "fast", "--addr", "0x3048"]);
+        assert_ne!(status, 0, "little={little}: the slot decompiled: {out}");
+        assert!(err.contains("identifies import __stack_chk_fail at 0x3048"), "little={little}: {err}");
+        std::fs::remove_file(path).unwrap();
+    }
+}

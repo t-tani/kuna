@@ -1,20 +1,27 @@
 //! (kuna `armwalkmode`) The ARM decode mode the Listing walk carries along the
 //! control flow it follows from code whose mode the image states, on an image
-//! whose metadata paints no mode.
+//! whose metadata does not paint the mode of every byte.
 //!
 //! A `blx imm` commits `TMode` at its target, and the context database fills
 //! that value up to the next point where the mode was set. A stripped image has
 //! no such point, so every address above a Thumb helper read as Thumb, and an
 //! A32 function placed there decoded as Thumb even when an A32 `bl` called it.
+//! A point paint has the same reach: one exported Thumb function made the A32
+//! `_fini` after it read as Thumb, and a Thumb `main` found by a prologue
+//! pattern below that symbol read as A32 together with every `bl` callee it
+//! alone reaches.
 //!
-//! The walk starts carrying a mode at an even `e_entry` and at each even
-//! function symbol, which the ELF for the ARM architecture makes A32. From an
-//! instruction decoded in a carried mode, a branch target and a fall-through
-//! keep the mode, and a direct call target takes the mode the call commits
-//! there (`blx imm` switches) or else keeps it (`bl`). Every other function
-//! entry, and every byte the walk does not reach, reads the database as before,
-//! the walk's own `blx` writes included, so code found only through a pointer
-//! or a prologue pattern keeps the mode it had.
+//! The walk starts carrying a mode at each entry the image states one for: an
+//! even `e_entry`, an even function symbol and an even `DT_INIT`/`DT_FINI` or
+//! init/fini-array pointer are A32 by the ELF for the ARM architecture, and the
+//! point paints the loader and the entry oracles emit — an odd `STT_FUNC`, a
+//! Thumb `main` from the crt1 hand-off, a prologue pattern's `<setcontext>` —
+//! state their value. From an instruction decoded in a carried mode, a branch
+//! target and a fall-through keep the mode, and a direct call target takes the
+//! mode the call commits there (`blx imm` switches) or else keeps it (`bl`).
+//! Every other function entry, and every byte the walk does not reach, reads
+//! the database as before, the walk's own `blx` writes included, so code found
+//! only through a pointer keeps the mode it had.
 //!
 //! The instruction after a call, or after a user-defined p-code operation such
 //! as `svc` or `bkpt`, is where a carried mode can run into another function:
@@ -30,8 +37,11 @@
 //! the database holds in another mode is painted with that mode, and the
 //! address after each painted run is marked as set, so the decompiler reads the
 //! instructions the walk found and a later `blx` write at a run stops at its end.
+//!
+//! Mapping symbols (`$a`/`$t`) and a Cortex-M vector table state the mode of
+//! the whole image, and there the walk reads the database alone.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use kuna_base::address::Address;
@@ -48,19 +58,19 @@ const TMODE: &[u8] = b"TMode";
 /// The most instructions one return search visits before it assumes a return.
 const RETURN_SEARCH_LIMIT: usize = 1 << 16;
 
-/// The `TMode` field of the language and the A32 roots, for an image the pass
-/// applies to.
+/// The `TMode` field of the language and the entries the image states a mode
+/// for, for an image the pass applies to.
 pub(super) struct ArmWalkMode {
     word: usize,
     shift: u32,
     mask: u32,
-    roots: BTreeSet<u64>,
+    roots: BTreeMap<u64, u32>,
 }
 
 impl ArmWalkMode {
     /// `Some` for a linked ARM ELF with an even `e_entry`, build attributes that
-    /// allow A32, no metadata `TMode` paint (mapping symbol, Thumb function
-    /// symbol, Cortex-M vector table, A32 function extent) and no `--isa`.
+    /// allow A32, no `TMode` paint that describes the whole image (mapping
+    /// symbols, a Cortex-M vector table) and no `--isa`.
     pub(super) fn for_object(
         file: &object::File<'_>,
         arch: &Architecture,
@@ -72,19 +82,22 @@ impl ArmWalkMode {
             || file.architecture() != object::Architecture::Arm
             || file.kind() == ObjectKind::Relocatable
             || file.entry() & 1 != 0
-            || painter.paints("TMode")
+            || painter.paints_image_mode()
             || crate::loader::kuna_armfloatabi::thumb_only(file)
         {
             return None;
         }
-        let roots: BTreeSet<u64> = file
+        let mut roots: BTreeMap<u64, u32> = file
             .symbols()
             .chain(file.dynamic_symbols())
             .filter(|sym| sym.kind() == SymbolKind::Text && sym.is_definition())
             .map(|sym| sym.address())
+            .chain(crate::analyzers::entry::dynamic_entry_points(file))
             .chain(std::iter::once(file.entry()))
             .filter(|&at| at != 0 && at & 1 == 0)
+            .map(|at| (at, 0))
             .collect();
+        roots.extend(painter.entry_modes());
         let range = arch.with_context_db_mut(|db| db.get_variable(TMODE)).ok()?;
         Some(ArmWalkMode {
             word: usize::try_from(range.get_word()).ok()?,
@@ -128,12 +141,10 @@ pub(super) struct WalkModes<'a> {
 }
 
 impl WalkModes<'_> {
-    /// The carried mode of a function entry: A32 at a root, else its call's.
+    /// The carried mode of a function entry: the one the image states for it,
+    /// else its call's.
     pub fn entry(&self, at: u64) -> Option<u32> {
-        if self.mode.roots.contains(&at) {
-            return Some(0);
-        }
-        self.calls.get(&at).copied()
+        self.mode.roots.get(&at).or_else(|| self.calls.get(&at)).copied()
     }
 
     /// The mode `at`, a successor of an instruction decoded in `mode`, takes.

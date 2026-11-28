@@ -51,20 +51,32 @@ pub fn linkage(file: &object::File<'_>) -> Option<MipsLinkage> {
 }
 
 /// Resolver instruction and end of each complete, symbol/GOT-backed import stub.
+/// The bytes come from the executable `.MIPS.stubs`; an image without a
+/// section table is read through its executable `PT_LOAD`s instead.
 fn scan_transfers(file: &object::File<'_>) -> Vec<(u64, u64)> {
+    let little = file.is_little_endian();
+    let identities = super::elf_plt::mips_stub_identities(file);
+    let transfer = |entry: u64, index: u64, bytes: &[u8], base: u64| -> Option<(u64, u64)> {
+        if entry & 3 != 0 { return None; }
+        let offset = usize::try_from(entry.checked_sub(base)?).ok()?;
+        if !is_resolver_stub(bytes.get(offset..)?, little, index) {
+            return None;
+        }
+        Some((entry.checked_add(RESOLVER_CALL)?, entry.checked_add(STUB_BYTES)?))
+    };
+    if file.sections().next().is_none() {
+        let Some(image) = super::kuna_mipsgot::elf_bytes(file) else { return Vec::new() };
+        let windows = super::elf_dynseg::exec_segments(image);
+        return identities.into_iter().filter_map(|(entry, index)| {
+            windows.iter().find_map(|&(base, bytes)| transfer(entry, index, bytes, base))
+        }).collect();
+    }
     let Some(section) = file.section_by_name(".MIPS.stubs") else { return Vec::new(); };
     if !matches!(section.flags(), SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0) {
         return Vec::new();
     }
     let Ok(bytes) = section.data() else { return Vec::new(); };
-    super::elf_plt::mips_stub_identities(file).into_iter().filter_map(|(entry, index)| {
-        if entry & 3 != 0 { return None; }
-        let offset = usize::try_from(entry.checked_sub(section.address())?).ok()?;
-        if !is_resolver_stub(bytes.get(offset..)?, file.is_little_endian(), index) {
-            return None;
-        }
-        Some((entry.checked_add(RESOLVER_CALL)?, entry.checked_add(STUB_BYTES)?))
-    }).collect()
+    identities.into_iter().filter_map(|(entry, index)| transfer(entry, index, bytes, section.address())).collect()
 }
 
 #[cfg(test)]
@@ -135,5 +147,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Without a section table the stub bytes are read through the executable
+    /// `PT_LOAD`: the same one transfer (baz's stub at 0x400510) as with it.
+    #[test]
+    fn sectionless_image_validates_stubs_through_its_segments() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let sectioned = std::fs::read(root.join("mipsplt_gnu_be")).unwrap();
+        let sectionless = std::fs::read(root.join("mipsplt_gnu_be_sectionless")).unwrap();
+        let expected = scan_transfers(&object::File::parse(sectioned.as_slice()).unwrap());
+        assert_eq!(expected, vec![(0x400518, 0x400520)]);
+        assert_eq!(scan_transfers(&object::File::parse(sectionless.as_slice()).unwrap()), expected);
     }
 }

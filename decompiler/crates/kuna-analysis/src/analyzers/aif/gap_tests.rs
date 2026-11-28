@@ -710,3 +710,73 @@ fn required_entry_must_be_a_reached_instruction_start() {
         assert_eq!(body.is_some(), reached, "required address {required:#x}");
     }
 }
+
+fn mips_be(bytes: Vec<u8>) -> (Sleigh, Rc<AddrSpace>) {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
+    let sla = std::fs::read(root.join("specs/Ghidra/Processors/MIPS/data/languages/mips32be.sla"))
+        .expect("AIF tests require built MIPS specs");
+    let mut engine = Sleigh::new(Box::new(Bytes(bytes)), Box::new(ContextInternal::new()));
+    engine.initialize_from_sla(&sla).unwrap();
+    engine.set_context_default("ISA_MODE", 0);
+    let space = Rc::clone(engine.base().manager().get_space_by_name("ram").unwrap());
+    (engine, space)
+}
+
+/// `addiu sp,sp,-0x20; sw ra,0x1c(sp); jr ra; addiu sp,sp,0x20` (MIPS32 BE).
+const MIPS_FRAME: [u8; 16] =
+    [0x27, 0xbd, 0xff, 0xe0, 0xaf, 0xbf, 0x00, 0x1c, 0x03, 0xe0, 0x00, 0x08, 0x27, 0xbd, 0x00, 0x20];
+
+/// A big-endian word whose first byte is `t` decodes as `jalx`, whose
+/// `globalset(Abs26, ISA_MODE=1)` paints MIPS16 from its target up. The gap
+/// walk reads such a word out of a string table before any code; its decode
+/// must stay in the probe's private context so the prologue after it, and
+/// every function the run decompiles later, still decodes as MIPS32.
+#[test]
+fn a_gap_decode_of_a_jalx_shaped_word_publishes_no_isa_mode() {
+    let mut bytes = vec![0u8; 0x1000];
+    let mut funcs = Vec::new();
+    for i in 0..20 {
+        let offset = i * 16;
+        bytes[offset..offset + 16].copy_from_slice(&MIPS_FRAME);
+        funcs.push(DiscoveredFunction {
+            entry: BASE + offset as u64,
+            name: None,
+            from_symbol: true,
+            has_no_return: false,
+            call_fixup: None,
+        });
+    }
+    // `jalx 0x100`: "t\0\0@" — its target precedes every function here.
+    bytes[0x200..0x204].copy_from_slice(&[0x74, 0x00, 0x00, 0x40]);
+    let prologue = BASE + 0x204;
+    bytes[0x204..0x214].copy_from_slice(&MIPS_FRAME);
+    let (engine, space) = mips_be(bytes);
+    let mut insns = Vec::new();
+    for func in &funcs {
+        for addr in (0..16).step_by(4).map(|off| func.entry + off) {
+            let decoded = decode_one(&engine, addr, &space, true, false).unwrap();
+            let c = crate::listing::classify::classify(&decoded.ops, addr, decoded.len);
+            insns.push(Insn {
+                addr,
+                len: decoded.len,
+                fall_through: c.fall_through,
+                flow: c.flow,
+                flows: c.flows,
+                mnemonic: decoded.mnemonic.into(),
+                operands: decoded.operands,
+                pcode: None,
+            });
+        }
+    }
+    let listing = Listing::from_model_for_test(insns, funcs, Vec::new(), vec![(BASE, BASE + 0x1000)]);
+    let isa_mode = |at: u64| {
+        engine.with_context_db_mut(|db| db.get_variable_value(b"ISA_MODE", &Address::new(Rc::clone(&space), at)))
+            .unwrap()
+    };
+    let entries = run_aif(&listing, &engine, Rc::clone(&space), listing.exec_ranges(), true, false, None, None);
+    assert!(entries.contains(&prologue), "the prologue after the word is a start: {entries:#x?}");
+    assert_eq!(isa_mode(prologue), 0, "the gap decode's globalset reached the live database");
+    assert_eq!(isa_mode(BASE + 0x100), 0);
+    let decoded = decode_one(&engine, prologue, &space, true, false).unwrap();
+    assert_eq!((decoded.len, decoded.mnemonic.as_str()), (4, "addiu"), "{}", decoded.operands);
+}

@@ -45,6 +45,40 @@ pub struct Target {
     pub little_endian: bool,
 }
 
+impl Target {
+    /// The target of a signature set for the images the engine decompiles
+    /// under the language `id` (`MIPS:BE:32:default`, with or without its
+    /// compiler spec), for a caller that holds the engine's id and no object
+    /// file. The container is the one the compiler spec names: PE under
+    /// `windows`, ELF otherwise. `None` for a processor the signature header
+    /// has no id for.
+    pub fn for_language(id: &str) -> Option<Target> {
+        let mut parts = id.split(':');
+        let (processor, endian, bits) = (parts.next()?, parts.next()?, parts.next()?);
+        let wide = bits == "64";
+        let architecture = match (processor.to_ascii_lowercase().as_str(), wide) {
+            ("x86", false) => Architecture::I386,
+            ("x86", true) => Architecture::X86_64,
+            ("arm", _) => Architecture::Arm,
+            ("aarch64", _) => Architecture::Aarch64,
+            ("mips", false) => Architecture::Mips,
+            ("mips", true) => Architecture::Mips64,
+            ("powerpc", false) => Architecture::PowerPc,
+            ("powerpc", true) => Architecture::PowerPc64,
+            ("sparc", false) => Architecture::Sparc,
+            ("sparc", true) => Architecture::Sparc64,
+            ("riscv", false) => Architecture::Riscv32,
+            ("riscv", true) => Architecture::Riscv64,
+            _ => return None,
+        };
+        let format = match parts.nth(1) {
+            Some("windows") => object::BinaryFormat::Pe,
+            _ => object::BinaryFormat::Elf,
+        };
+        Some(Target { architecture, format, little_endian: endian != "BE" })
+    }
+}
+
 /// The patterns of one object, with the names it defines as data.
 pub struct ObjectPatterns {
     pub target: Target,

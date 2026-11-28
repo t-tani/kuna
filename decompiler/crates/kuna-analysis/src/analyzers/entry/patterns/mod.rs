@@ -239,6 +239,30 @@ fn hex_val(c: char) -> Option<u32> {
 struct PatternPairs {
     pre: Vec<Ditted>,
     post: Vec<Ditted>,
+    context: Option<PatternContext>,
+}
+
+/// A bare `<pattern>` with an unconditional `<funcstart/>`.
+struct BarePattern {
+    data: Ditted,
+    context: Option<PatternContext>,
+}
+
+/// The `<setcontext name=".." value=".."/>` a pattern applies at its match: the
+/// decode mode the hit is read in (`TMode=1` for the ARM Thumb pairs). Ghidra's
+/// `FunctionStartAnalyzer` runs it as the pattern's `ContextAction` before it
+/// disassembles; without it a Thumb prologue found in an A32 region decodes as A32.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternContext {
+    pub var: &'static str,
+    pub value: u32,
+}
+
+/// One function start the pattern set found, with the context its pattern sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PatternHit {
+    pub vma: u64,
+    pub context: Option<PatternContext>,
 }
 
 /// The compiled function-start pattern set for one architecture.
@@ -247,7 +271,7 @@ pub struct FuncStartPatterns {
     pairs: Vec<PatternPairs>,
     /// Bare `<pattern>`s whose only action is an unconditional `<funcstart/>`
     /// (no `after`/`validcode`/`thunk`/`label`). Matched at any aligned offset.
-    bare: Vec<Ditted>,
+    bare: Vec<BarePattern>,
     /// Instruction alignment for the arch (`FunctionStartAnalyzer.applyActionToSet`
     /// rejects an unaligned mark: `addr % getInstructionAlignment() != 0`).
     align: u64,
@@ -266,7 +290,13 @@ impl FuncStartPatterns {
     ///
     /// Returns absolute VMAs (`sec_addr + offset`), sorted/deduped.
     pub fn scan(&self, sec_addr: u64, data: &[u8]) -> Vec<u64> {
-        let mut out: Vec<u64> = Vec::new();
+        self.scan_hits(sec_addr, data).into_iter().map(|hit| hit.vma).collect()
+    }
+
+    /// [`scan`](Self::scan) with the `<setcontext>` of the pattern that matched
+    /// each start; the first matching pattern decides, bare patterns before pairs.
+    pub fn scan_hits(&self, sec_addr: u64, data: &[u8]) -> Vec<PatternHit> {
+        let mut out: Vec<PatternHit> = Vec::new();
         let n = data.len();
         for off in 0..n {
             let vma = sec_addr + off as u64;
@@ -274,20 +304,20 @@ impl FuncStartPatterns {
                 continue;
             }
             let here = &data[off..];
-            let mut hit = false;
+            let mut hit = None;
             // Bare <funcstart/> patterns. A pattern may carry a `*` mark: the bytes
             // before the mark are *context* that must precede the candidate, and the
             // candidate is the marked byte. So the full sequence must match starting
             // at `off - mark`, placing the marked byte at `off`. With `mark == 0`
             // (no `*`) this is just "the sequence matches at the candidate".
             for b in &self.bare {
-                if b.mark <= off && b.matches(&data[off - b.mark..]) {
-                    hit = true;
+                if b.data.mark <= off && b.data.matches(&data[off - b.data.mark..]) {
+                    hit = Some(b.context);
                     break;
                 }
             }
             // <patternpairs>: a post at the candidate + a pre ending at it.
-            if !hit {
+            if hit.is_none() {
                 'pairs: for pp in &self.pairs {
                     // Find a post matching at the candidate first (cheap reject).
                     if !pp.post.iter().any(|p| p.matches(here)) {
@@ -299,19 +329,19 @@ impl FuncStartPatterns {
                         if plen <= off {
                             let pre_slice = &data[off - plen..off];
                             if pre.matches(pre_slice) {
-                                hit = true;
+                                hit = Some(pp.context);
                                 break 'pairs;
                             }
                         }
                     }
                 }
             }
-            if hit {
-                out.push(vma);
+            if let Some(context) = hit {
+                out.push(PatternHit { vma, context });
             }
         }
-        out.sort_unstable();
-        out.dedup();
+        out.sort_unstable_by_key(|hit| hit.vma);
+        out.dedup_by_key(|hit| hit.vma);
         out
     }
 
@@ -329,19 +359,19 @@ impl FuncStartPatterns {
 /// funcstart sequences. A faithful-but-minimal walker: it does NOT need a general
 /// XML parser (the pattern files are flat and machine-generated). It extracts:
 ///   - each `<patternpairs>…</patternpairs>` block → its `<prepatterns>` `<data>`
-///     sequences and, when the `<postpatterns>` carries a `<funcstart/>` (and not
-///     a `<possiblefuncstart/>`), its `<data>` post sequences;
+///     sequences and, when the `<postpatterns>` carries a `<funcstart/>` (or, with
+///     `possible_pairs`, a bare `<possiblefuncstart/>`), its `<data>` post sequences;
 ///   - each top-level `<pattern>…</pattern>` whose body has a `<funcstart` (no
 ///     `after`/`validcode`/`thunk`/`label`/`section` attribute) and not a
 ///     `<possiblefuncstart` → its single `<data>` sequence as a bare pattern.
-fn parse_patternlist(xml: &str, pairs: &mut Vec<PatternPairs>, bare: &mut Vec<Ditted>) {
+fn parse_patternlist(xml: &str, pairs: &mut Vec<PatternPairs>, bare: &mut Vec<BarePattern>, possible_pairs: bool) {
     // Walk <patternpairs> blocks.
     let mut rest = xml;
     while let Some(open) = rest.find("<patternpairs") {
         let after_open = &rest[open..];
         let Some(close_rel) = after_open.find("</patternpairs>") else { break };
         let block = &after_open[..close_rel];
-        parse_patternpairs(block, pairs);
+        parse_patternpairs(block, pairs, possible_pairs);
         rest = &after_open[close_rel + "</patternpairs>".len()..];
     }
     // Walk top-level <pattern> … </pattern> blocks. The substring search also sees
@@ -366,9 +396,10 @@ fn parse_patternlist(xml: &str, pairs: &mut Vec<PatternPairs>, bare: &mut Vec<Di
 }
 
 /// Parse one `<patternpairs>` block: collect the `<prepatterns>` `<data>` and, IFF
-/// the `<postpatterns>` carries an unconditional `<funcstart/>` (not
-/// `<possiblefuncstart/>`), the `<postpatterns>` `<data>` post sequences.
-fn parse_patternpairs(block: &str, pairs: &mut Vec<PatternPairs>) {
+/// the `<postpatterns>` carries an unconditional `<funcstart/>` (or, with
+/// `possible_pairs`, an unconditional `<possiblefuncstart/>`), the
+/// `<postpatterns>` `<data>` post sequences.
+fn parse_patternpairs(block: &str, pairs: &mut Vec<PatternPairs>, possible_pairs: bool) {
     let pre = match (block.find("<prepatterns>"), block.find("</prepatterns>")) {
         (Some(a), Some(b)) if b > a => collect_data(&block[a + "<prepatterns>".len()..b]),
         _ => Vec::new(),
@@ -379,14 +410,38 @@ fn parse_patternpairs(block: &str, pairs: &mut Vec<PatternPairs>) {
         let after = &rest[a + "<postpatterns>".len()..];
         let Some(b) = after.find("</postpatterns>") else { break };
         let post_block = &after[..b];
-        if post_has_funcstart(post_block) {
+        if post_has_funcstart(post_block)
+            || (possible_pairs && unconditional_action(post_block, "<possiblefuncstart"))
+        {
             let post = collect_data(post_block);
             if !pre.is_empty() && !post.is_empty() {
-                pairs.push(PatternPairs { pre: pre.clone(), post });
+                pairs.push(PatternPairs { pre: pre.clone(), post, context: parse_setcontext(post_block) });
             }
         }
         rest = &after[b + "</postpatterns>".len()..];
     }
+}
+
+/// The decode-mode context variables the vendored pattern files set
+/// (`ARM_*_patterns.xml` `TMode`, `MIPS_*_patterns.xml` `ISA_MODE`); a
+/// `<setcontext>` of any other variable is not a decode mode and is dropped.
+const DECODE_MODE_VARIABLES: [&str; 2] = ["TMode", "ISA_MODE"];
+
+/// The `<setcontext name=".." value=".."/>` of a pattern body, if any.
+fn parse_setcontext(body: &str) -> Option<PatternContext> {
+    let tag = &body[body.find("<setcontext")?..];
+    let tag = &tag[..tag.find("/>")?];
+    let attr = |key: &str| -> Option<&str> {
+        let rest = &tag[tag.find(&format!("{key}=\""))? + key.len() + 2..];
+        Some(&rest[..rest.find('"')?])
+    };
+    let var = DECODE_MODE_VARIABLES.into_iter().find(|&var| Some(var) == attr("name"))?;
+    let value = attr("value")?;
+    let value = match value.strip_prefix("0x") {
+        Some(hex) => u32::from_str_radix(hex, 16).ok()?,
+        None => value.parse().ok()?,
+    };
+    Some(PatternContext { var, value })
 }
 
 /// True if a `<postpatterns>`/`<pattern>` body carries an unconditional
@@ -395,7 +450,13 @@ fn parse_patternpairs(block: &str, pairs: &mut Vec<PatternPairs>) {
 /// never matches inside `<possiblefuncstart` (that tag has no `<funcstart`
 /// substring), so a found `<funcstart` is already the strict action.
 fn post_has_funcstart(body: &str) -> bool {
-    let Some(fs) = body.find("<funcstart") else { return false };
+    unconditional_action(body, "<funcstart")
+}
+
+/// True if `body` carries the action `tag` with none of the Listing-dependent
+/// attributes (`after`/`validcode`/`thunk`/`label`/`section`/`noreturn`).
+fn unconditional_action(body: &str, tag: &str) -> bool {
+    let Some(fs) = body.find(tag) else { return false };
     let tag_tail = &body[fs..];
     let Some(end) = tag_tail.find('>') else { return false };
     let tag = &tag_tail[..end];
@@ -413,15 +474,16 @@ fn post_has_funcstart(body: &str) -> bool {
 
 /// Parse one bare `<pattern>` block: if it has an unconditional `<funcstart/>`
 /// (and no `<prepatterns>`, i.e. it is a single-data pattern), add its `<data>`.
-fn parse_bare_pattern(block: &str, bare: &mut Vec<Ditted>) {
+fn parse_bare_pattern(block: &str, bare: &mut Vec<BarePattern>) {
     if block.contains("<prepatterns>") {
         return; // a patternpairs body that slipped through — skip.
     }
     if !post_has_funcstart(block) {
         return;
     }
-    for d in collect_data(block) {
-        bare.push(d);
+    let context = parse_setcontext(block);
+    for data in collect_data(block) {
+        bare.push(BarePattern { data, context });
     }
 }
 
@@ -463,12 +525,13 @@ const PPC_LE: &str = include_str!("PPC_LE_patterns.xml");
 const PPC_BE: &str = include_str!("PPC_BE_patterns.xml");
 
 /// Compile a set of vendored XMLs into one [`FuncStartPatterns`] with the given
-/// instruction alignment.
-fn compile(xmls: &[&str], align: u64) -> FuncStartPatterns {
+/// instruction alignment. `possible_pairs` admits the `<patternpairs>` whose post
+/// action is a bare `<possiblefuncstart/>` as well (see [`for_arch`]).
+fn compile(xmls: &[&str], align: u64, possible_pairs: bool) -> FuncStartPatterns {
     let mut pairs = Vec::new();
     let mut bare = Vec::new();
     for xml in xmls {
-        parse_patternlist(xml, &mut pairs, &mut bare);
+        parse_patternlist(xml, &mut pairs, &mut bare, possible_pairs);
     }
     FuncStartPatterns { pairs, bare, align }
 }
@@ -480,11 +543,21 @@ fn compile(xmls: &[&str], align: u64) -> FuncStartPatterns {
 /// language id). Cached per arch so the parse runs once.
 ///
 /// **`None` also when the vendored XMLs parse to an empty set** — i.e. when an
-/// arch's `<patternpairs>` carry only `<possiblefuncstart/>` (AArch64, PowerPC).
-/// Those are a weaker hint Ghidra confirms later with the Listing, not a
-/// byte-decidable function start, so they contribute nothing here (a documented
-/// LOSS). The arches that yield a non-empty set are x86-64, i386, ARM, RISC-V,
-/// and MIPS.
+/// arch's `<patternpairs>` carry only `<possiblefuncstart/>` (AArch64, PowerPC
+/// 64). Those are a weaker hint Ghidra confirms with its PseudoDisassembler, not
+/// a byte-decidable function start, so they contribute nothing here (a
+/// documented LOSS). The arches that yield a non-empty set are x86-64, i386,
+/// ARM, RISC-V, MIPS and PowerPC 32.
+///
+/// **PowerPC 32 admits its `<possiblefuncstart/>` patternpairs.** Every pair's
+/// prepattern is a whole terminator (`blr`, unconditional `b`) and every
+/// postpattern a whole frame opener (`stwu r1,-N(r1)`, `mfspr rX,LR`, the
+/// `or r12,r1,r1; stw r12,0(r1)` form), both matched on the 4-byte instruction
+/// grid of a fixed-width ISA, so the confirmation Ghidra defers — that the bytes
+/// at the mark disassemble as that opener after a terminator — is already in the
+/// match; the recursive-descent walk then decodes every seed. Measured on a
+/// stripped glibc 2.3.5 PPC32 executable (`xl2tpd`, 178 functions): 143 matches,
+/// 143 functions, no false start. The `after="defined"` bare patterns stay out.
 pub fn for_arch(
     arch: object::Architecture,
     little_endian: bool,
@@ -506,30 +579,40 @@ pub fn for_arch(
         // either way; upstream selects by compiler id, but at the analyzer tier we
         // union so a stripped binary matches regardless of the unknown toolchain).
         // 1-byte instruction alignment (x86).
-        A::X86_64 | A::X86_64_X32 => cached!(X8664, compile(&[X86_64_GCC, X86_64_WIN], 1)),
+        A::X86_64 | A::X86_64_X32 => cached!(X8664, compile(&[X86_64_GCC, X86_64_WIN], 1, false)),
         // 32-bit x86: gcc (incl. the prepatterns file) + windows.
-        A::I386 => cached!(X86, compile(&[X86_GCC, X86_GCC_PRE, X86_WIN], 1)),
+        A::I386 => cached!(X86, compile(&[X86_GCC, X86_GCC_PRE, X86_WIN], 1, false)),
         // AArch64: 4-byte fixed-width A64 instructions.
-        A::Aarch64 | A::Aarch64_Ilp32 => cached!(AARCH64, compile(&[AARCH64_LE], 4)),
+        A::Aarch64 | A::Aarch64_Ilp32 => cached!(AARCH64, compile(&[AARCH64_LE], 4, false)),
         // ARM/Thumb: 2-byte alignment covers Thumb (an A32 start is still 4-aligned
         // by its byte content; a 2-byte grid only widens the candidate set).
-        A::Arm => cached!(ARMLE, compile(&[ARM_LE], 2)),
+        A::Arm => cached!(ARMLE, compile(&[ARM_LE], 2, false)),
         // RISC-V: 2-byte alignment (the compressed C extension).
-        A::Riscv32 | A::Riscv64 => cached!(RISCV, compile(&[RISCV_GC], 2)),
+        A::Riscv32 | A::Riscv64 => cached!(RISCV, compile(&[RISCV_GC], 2, false)),
         // MIPS: 4-byte fixed-width; pick endianness.
         arch if crate::loader::kuna_mipsabi::is_mips(arch) => {
             if little_endian {
-                cached!(MIPSLE, compile(&[MIPS_LE], 4))
+                cached!(MIPSLE, compile(&[MIPS_LE], 4, false))
             } else {
-                cached!(MIPSBE, compile(&[MIPS_BE], 4))
+                cached!(MIPSBE, compile(&[MIPS_BE], 4, false))
             }
         }
-        // PowerPC: 4-byte fixed-width; pick endianness.
-        A::PowerPc | A::PowerPc64 => {
+        // PowerPC 32: 4-byte fixed-width; pick endianness; the possible-start
+        // pairs are admitted (see above).
+        A::PowerPc => {
             if little_endian {
-                cached!(PPCLE, compile(&[PPC_LE], 4))
+                cached!(PPCLE, compile(&[PPC_LE], 4, true))
             } else {
-                cached!(PPCBE, compile(&[PPC_BE], 4))
+                cached!(PPCBE, compile(&[PPC_BE], 4, true))
+            }
+        }
+        // PowerPC 64: the same files, strict `<funcstart/>` only (the openers are
+        // the 32-bit `stwu`; no on-target measurement yet).
+        A::PowerPc64 => {
+            if little_endian {
+                cached!(PPC64LE, compile(&[PPC_LE], 4, false))
+            } else {
+                cached!(PPC64BE, compile(&[PPC_BE], 4, false))
             }
         }
         _ => {
@@ -657,7 +740,7 @@ mod tests {
         ] {
             assert!(for_arch(a, le).is_some(), "{a:?} should have a <funcstart/> pattern set");
         }
-        // AArch64/PPC carry only `<possiblefuncstart/>` patternpairs (+ conditioned
+        // AArch64/PPC64 carry only `<possiblefuncstart/>` patternpairs (+ conditioned
         // bare patterns) ⇒ no unconditional funcstart ⇒ no set (None), faithfully
         // (a documented LOSS at this disassembler-free tier, not a bug).
         for (a, le) in [
@@ -670,5 +753,49 @@ mod tests {
                 "{a:?} has only <possiblefuncstart/> patternpairs ⇒ no funcstart set"
             );
         }
+    }
+
+    /// The ARM Thumb pairs carry `<setcontext name="TMode" value="1"/>`: a hit
+    /// reports it, and a set without one (x86-64) reports none.
+    #[test]
+    fn thumb_pair_hit_carries_its_setcontext() {
+        let set = for_arch(object::Architecture::Arm, true).expect("ARM set");
+        // bx lr; push {r4,lr}; sub sp,#8 — the start is the push.
+        let code = [0x70, 0x47, 0x10, 0xb5, 0x82, 0xb0];
+        let hits = set.scan_hits(0x1000, &code);
+        assert_eq!(
+            hits,
+            vec![PatternHit { vma: 0x1002, context: Some(PatternContext { var: "TMode", value: 1 }) }]
+        );
+        assert_eq!(set.scan(0x1000, &code), vec![0x1002]);
+        let set = for_arch(object::Architecture::X86_64, true).unwrap();
+        let mut data = vec![0u8; 0x20];
+        data[0x08..0x10].copy_from_slice(&[0x0f, 0x1f, 0x84, 0, 0, 0, 0, 0]);
+        data[0x10..0x18].copy_from_slice(&[0x53, 0x48, 0x89, 0xfb, 0x48, 0x8d, 0x04, 0x1b]);
+        let hit = set.scan_hits(0x1120, &data).into_iter().find(|hit| hit.vma == 0x1130).unwrap();
+        assert_eq!(hit.context, None);
+    }
+
+    /// PowerPC 32 admits the `<possiblefuncstart/>` pairs: a terminator before a
+    /// frame opener on the word grid. The `after="defined"` bare patterns and the
+    /// `blrl` label pattern stay out.
+    #[test]
+    fn ppc32_admits_terminator_opener_pairs() {
+        let set = for_arch(object::Architecture::PowerPc, false).expect("PPC32 BE set");
+        assert_eq!(set.pairs.len(), 2, "both <patternpairs> blocks");
+        assert!(set.bare.is_empty(), "no bare pattern is unconditional");
+        // blr; stwu r1,-0x20(r1); mflr r0  — a function start at +4.
+        let code = [0x4e, 0x80, 0x00, 0x20, 0x94, 0x21, 0xff, 0xe0, 0x7c, 0x08, 0x02, 0xa6];
+        assert_eq!(set.scan(0x1000_0000, &code), vec![0x1000_0004]);
+        // b .+8; mflr r0  — the branch-terminated form.
+        let code = [0x48, 0x00, 0x00, 0x08, 0x7c, 0x08, 0x02, 0xa6];
+        assert_eq!(set.scan(0x1000_0000, &code), vec![0x1000_0004]);
+        // bl (link) before the opener is not a terminator; nothing fires.
+        let code = [0x48, 0x00, 0x00, 0x09, 0x94, 0x21, 0xff, 0xe0];
+        assert_eq!(set.scan(0x1000_0000, &code), Vec::<u64>::new());
+        // An unaligned match is off the instruction grid.
+        let code = [0x00, 0x4e, 0x80, 0x00, 0x20, 0x94, 0x21, 0xff, 0xe0];
+        assert_eq!(set.scan(0x1000_0000, &code), Vec::<u64>::new());
+        assert!(for_arch(object::Architecture::PowerPc, true).is_some(), "the LE file too");
     }
 }

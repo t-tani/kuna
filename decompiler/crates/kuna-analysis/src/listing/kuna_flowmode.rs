@@ -100,7 +100,7 @@ impl FlowMode {
             || file.format() != object::BinaryFormat::Elf
             || file.architecture() != object::Architecture::Arm
             || file.kind() == ObjectKind::Relocatable
-            || painter.paints("TMode")
+            || painter.paints_metadata_mode()
             || crate::loader::kuna_armfloatabi::thumb_only(file)
         {
             return None;

@@ -107,6 +107,16 @@ fn split_qualifier(tok: &str) -> (Option<String>, String) {
     }
 }
 
+/// The parameter slot a `name`/`type` `<symbol>` operand names: a decimal
+/// position (`0` is the first parameter).  A C identifier cannot start with a
+/// digit, so the two readings never meet.
+pub fn parameter_slot(symbol: &str) -> Option<i32> {
+    if symbol.is_empty() || !symbol.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    symbol.parse().ok()
+}
+
 /// Normalise a storage operand to the console's machine-address syntax.
 ///
 /// Storage is spelled the way the console spells it — `%RDI`, `[register,0x38,8]`,

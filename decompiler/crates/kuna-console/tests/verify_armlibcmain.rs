@@ -1,13 +1,16 @@
 //! End-to-end gate for the non-PIE ARM crt1 entry: a non-PIE ARM32 ELF recovers
-//! the `main` its crt1 `_start` hands to `__libc_start_main` (P1 program prep).
+//! the `main` its crt1 `_start` hands to the C runtime entry (P1 program prep).
 //!
 //! Fixtures: `armlibcmain_le32` (the classic `crt1.o` shape, `main` in a literal
-//! pool word at 0x103dc) and `armlibcmain_got_le32` (the shape a modern
+//! pool word at 0x103dc), `armlibcmain_got_le32` (the shape a modern
 //! `-no-pie` link supplies, `main` at 0x10518 in a `.got` slot the linker filled
-//! with no relocation to find it by). Both print a prompt from `main` and are
-//! stripped, so nothing but `_start` says where the program's body is. Without
-//! the pass `main` was not a function at all: its body fell inside the extent of
-//! the entry before it, so the prompt it prints had no reader.
+//! with no relocation to find it by) and `armuclibcmain_le32` (uClibc's crt1,
+//! which tail-jumps to `__uClibc_main` with `b` and whose pool word `0x10181`
+//! carries the Thumb bit of a `-mthumb` `main`). The first two print a prompt
+//! from `main` and are stripped, so nothing but `_start` says where the
+//! program's body is. Without the pass `main` was not a function at all: its
+//! body fell inside the extent of the entry before it, so the prompt it prints
+//! had no reader.
 
 use std::path::PathBuf;
 
@@ -70,5 +73,19 @@ fn both_crt1_shapes_recover_main() {
             );
         }
     }
+}
+
+/// uClibc's crt1: `main` is named at the even address and decompiled in the
+/// Thumb its pool word states, so its body is the call to the leaf at 0x10174
+/// and `return 0`, not `halt_baddata()`.
+#[test]
+fn the_uclibc_crt1_shape_recovers_a_thumb_main() {
+    let prog = bootstrap("armuclibcmain_le32");
+    assert!(prog.lookup_symbol("main").is_some(), "main must be discovered");
+    let body = decompile(prog, "main");
+    assert!(body.contains("main("), "declared under that name; got:\n{body}");
+    assert!(!body.contains("halt_"), "decoded as Thumb; got:\n{body}");
+    assert!(body.contains("0x10174") || body.contains("sub_10174"), "calls the leaf; got:\n{body}");
+    assert!(body.contains("return 0;"), "got:\n{body}");
 }
 

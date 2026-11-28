@@ -45,9 +45,13 @@
 //!
 //! Only one hop, and only through read-only memory. A writable slot (a GOT
 //! entry, a `.data` pointer) is whatever the loader or the program last wrote
-//! there, and the image's copy of it is not evidence of anything.
+//! there, and the image's copy of it is not evidence of anything — unless the
+//! loader proved nothing ever writes it: the slots of a MIPS primary GOT the
+//! linker resolved and the whole `.got` of a MIPS static link
+//! (`kuna_mipsgot`) are carried with the read-only sections, so a switch
+//! table addressed through one reads (`kuna_gpswitch`).
 
-use object::read::{Object, ObjectSection};
+use object::read::{Object, ObjectSection, ObjectSegment};
 use object::SectionKind;
 
 /// ELF section-header flag `SHF_WRITE` (the section is writable at run time).
@@ -68,7 +72,8 @@ pub(super) struct PoolImage<'a> {
 impl<'a> PoolImage<'a> {
     /// The read-only image of `file`, or `None` when it has no read-only mapped
     /// section with content (nothing could ever be followed, so the walk should
-    /// not carry the check at all).
+    /// not carry the check at all). The words the loader proved constant in
+    /// writable memory ([`constant_slots`]) read alongside.
     pub(super) fn new(file: &'a object::File<'a>) -> Option<Self> {
         let mut ro: Vec<(u64, u64, &'a [u8])> = Vec::new();
         for sec in file.sections() {
@@ -83,6 +88,10 @@ impl<'a> PoolImage<'a> {
             let hi = lo.saturating_add(size.min(data.len() as u64));
             ro.push((lo, hi, data));
         }
+        if ro.is_empty() {
+            return None;
+        }
+        ro.extend(constant_slots(file));
         Self::from_ranges(ro, if file.is_64() { 8 } else { 4 }, file.is_little_endian())
     }
 
@@ -259,6 +268,36 @@ fn is_read_only(sec: &object::Section) -> bool {
             SectionKind::Text | SectionKind::ReadOnlyData | SectionKind::ReadOnlyString
         ),
     }
+}
+
+/// The writable words the loader proved constant, with their file bytes: the
+/// resolved slots of a MIPS primary GOT and the whole `.got` of a MIPS static
+/// link (`kuna_mipsgot`), which the run-time loader never rewrites. Each
+/// `[start, stop]` is read out of the section or, without a section table,
+/// the segment holding it.
+fn constant_slots<'a>(file: &'a object::File<'a>) -> Vec<(u64, u64, &'a [u8])> {
+    let mut ranges = crate::loader::kuna_mipsgot::const_ranges(file);
+    ranges.extend(crate::loader::elf_plt::mips_got_const_ranges(file));
+    ranges.extend(crate::loader::kuna_mipsgot::static_got_range(file));
+    ranges
+        .into_iter()
+        .filter_map(|(start, stop)| {
+            let (lo, data) = file_bytes(file, start, stop.checked_add(1)?)?;
+            Some((start, stop + 1, &data[(start - lo) as usize..(stop + 1 - lo) as usize]))
+        })
+        .collect()
+}
+
+/// The section or segment with file content covering `[lo, hi)`, as its start
+/// and bytes.
+fn file_bytes<'a>(file: &'a object::File<'a>, lo: u64, hi: u64) -> Option<(u64, &'a [u8])> {
+    let covers = |start: u64, data: &'a [u8]| {
+        (lo >= start && hi <= start.saturating_add(data.len() as u64)).then_some((start, data))
+    };
+    file.sections()
+        .filter(|sec| sec.address() != 0)
+        .find_map(|sec| covers(sec.address(), sec.data().ok()?))
+        .or_else(|| file.segments().find_map(|seg| covers(seg.address(), seg.data().ok()?)))
 }
 
 #[cfg(test)]

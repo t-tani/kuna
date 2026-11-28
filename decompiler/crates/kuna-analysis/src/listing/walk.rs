@@ -241,6 +241,8 @@ pub(super) struct StepCtx<'a> {
     pub a32_tables: Option<&'a super::kuna_a32switch::A32Tables<'a>>,
     /// The table reader for an AArch64 compact jump-table dispatch.
     pub a64_tables: Option<&'a super::kuna_a64switch::A64Tables<'a>>,
+    /// `gpswitch`: the table reader for a MIPS gp-relative dispatch.
+    pub mips_tables: Option<&'a super::kuna_gpswitch::MipsTables<'a>>,
     /// `armframes`: the decodes certified by earlier frame-recovery rounds.
     pub memo: Option<&'a super::kuna_decodememo::DecodeMemo>,
 }
@@ -403,6 +405,17 @@ where
             refs.file(vma, target, RefKind::Code);
         }
     }
+    // The case bodies of a MIPS gp-relative table are this function's own
+    // successors. See [`super::kuna_gpswitch`].
+    if let Some(tables) = ctx.mips_tables.filter(|_| {
+        c.flow.is_computed && c.flow.is_jump && !c.flow.is_call && c.flows.is_empty()
+    }) {
+        let decoded = |at: u64| insns.decoded(at);
+        for target in tables.targets(ctx.translate, ctx.code_space, ctx.exec_ranges, &decoded, vma).cases {
+            out.insn(target);
+            refs.file(vma, target, RefKind::Code);
+        }
+    }
     true
 }
 
@@ -475,6 +488,7 @@ pub(super) fn walk(
     tables: Option<&super::kuna_thumbswitch::HalfwordTables<'_>>,
     a32_tables: Option<&super::kuna_a32switch::A32Tables<'_>>,
     a64_tables: Option<&super::kuna_a64switch::A64Tables<'_>>,
+    mips_tables: Option<&super::kuna_gpswitch::MipsTables<'_>>,
     x86_tables: Option<&super::kuna_x86listingswitch::X86Tables<'_>>,
     memo: Option<&super::kuna_decodememo::DecodeMemo>,
 ) -> WalkState {
@@ -493,7 +507,7 @@ pub(super) fn walk(
     let policy = WalkPolicy::from_arch(arch, want_stack_callbacks);
     let ctx = StepCtx {
         translate, code_space, exec_ranges, local_entries, tail_transfers, policy, detail, tables,
-        a32_tables, a64_tables, memo,
+        a32_tables, a64_tables, mips_tables, memo,
     };
 
     let st = walk_plain(&ctx, arch, seeds, seed_funcs, painter, plan, frames, arm_walk, resumed);
@@ -650,6 +664,9 @@ fn walk_serial(
     while let Some(entry) = func_worklist.pop() {
         if !visited_funcs.insert(entry) {
             continue; // already walked this function
+        }
+        if let Some(tables) = ctx.mips_tables {
+            tables.enter(entry);
         }
 
         if walk_context.is_none() {

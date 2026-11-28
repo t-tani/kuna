@@ -728,6 +728,61 @@ fn a_parameter_named_after_a_type_reaches_the_emitted_c() {
     assert!(sig.contains("char *pass"), "the second parameter moved too: {sig}");
 }
 
+/// The signature line of the emitted C.
+fn signature_of(code: &str) -> String {
+    code.lines().find(|l| l.contains("authenticate(")).unwrap_or_else(|| panic!("no signature:\n{code}")).to_string()
+}
+
+/// A `type` on a parameter named as the first pass printed it rewrites the
+/// prototype's input, and the second pass is seeded with that input
+/// (`assertions::carried_params`): the signature shows the stated type.
+#[test]
+fn a_type_on_a_parameter_by_name_reaches_the_signature() {
+    let (baseline, _) = decompile_with(Vec::new());
+    assert!(signature_of(&baseline).contains("a0"), "the first parameter is printed as a0: {}", signature_of(&baseline));
+    let (code, report) = decompile_with(vec![directive(
+        "type a0 unsigned long",
+        Body::Type { func: None, symbol: "a0".into(), decl: "unsigned long".into() },
+    )]);
+    all_applied(&report);
+    let signature = signature_of(&code);
+    assert!(
+        signature.contains("uint8 a0") || signature.contains("unsigned long a0"),
+        "the parameter retype did not land: {signature}"
+    );
+}
+
+/// A parameter stated by its slot: `1` is the second parameter whatever the
+/// first pass named it, and a `name` by slot reads the slot against the same
+/// pass, so the two land on one parameter.
+#[test]
+fn a_type_and_a_name_on_a_parameter_by_slot_reach_the_signature() {
+    let (code, report) = decompile_with(vec![
+        directive(
+            "type authenticate::1 void *",
+            Body::Type { func: Some(TARGET.into()), symbol: "1".into(), decl: "void *".into() },
+        ),
+        directive("name 1 pass", Body::Name { func: None, symbol: "1".into(), newname: "pass".into() }),
+    ]);
+    all_applied(&report);
+    let signature = signature_of(&code);
+    assert!(signature.contains("void *pass"), "the slot directives did not land on the second parameter: {signature}");
+    assert!(!signature.contains("a1"), "the second parameter kept its pass name: {signature}");
+}
+
+/// A slot no parameter fills is rejected by position, like a name nothing
+/// answers to.
+#[test]
+fn a_slot_no_parameter_fills_is_rejected() {
+    let (code, report) = decompile_with(vec![directive(
+        "type 7 int",
+        Body::Type { func: None, symbol: "7".into(), decl: "int".into() },
+    )]);
+    assert_eq!(report[0].status, "rejected");
+    assert_eq!(report[0].detail.as_deref(), Some("No parameter in slot 7"));
+    assert!(signature_of(&code).contains("a0"), "a rejected directive moved the signature:\n{code}");
+}
+
 // --- the register locals (`docs/re-needs/local-type-assertion-target.md`) ----
 //
 // `authenticate`'s `int v1; // eax` is a HighVariable the naming pass named, not

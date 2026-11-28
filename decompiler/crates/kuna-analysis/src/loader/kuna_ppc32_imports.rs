@@ -136,6 +136,19 @@ fn resolve_impl(file: &object::File<'_>, prove_pic: bool) -> Vec<PltSym> {
     out
 }
 
+/// The `[entry, entry + 8)` ranges of a BSS-PLT's import entries: a `.plt`
+/// with no file bytes (`SHT_NOBITS`, the pre-secure-plt ABI) whose two-word
+/// stubs the dynamic linker writes at run time. Each is a named function
+/// symbol for call naming and an import slot, never a body; empty for a
+/// code `.plt` or off-PPC32.
+pub(crate) fn bss_plt_slots(file: &object::File<'_>) -> Vec<(u64, u64)> {
+    let (bss, slots) = slots(file);
+    if !bss {
+        return Vec::new();
+    }
+    slots.into_keys().map(|addr| (addr, addr + 8)).collect()
+}
+
 pub(super) fn word(file: &object::File<'_>, bytes: &[u8]) -> u32 {
     let bytes = bytes[..4].try_into().unwrap();
     if file.is_little_endian() {

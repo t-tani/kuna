@@ -26,46 +26,57 @@
 //!
 //! Both shapes glibc's ARM `crt1.o` has shipped, distinguished by the
 //! instruction that follows the pool load, and both anchored on the same
-//! landmark — the `bl` to the PLT stub the import table names
-//! `__libc_start_main`:
+//! landmark — the branch to the PLT stub the import table names
+//! `__libc_start_main`, or `__uClibc_main` on uClibc, whose `crt1.S` ends
+//! `_start` with a `b` to it rather than a `bl`:
 //!
-//! - **literal pool** (the classic `crt1.o`): `ldr r0,[pc,#imm]` where the pool
-//!   word IS `main`'s address.
+//! - **literal pool** (the classic `crt1.o`, and uClibc's): `ldr r0,[pc,#imm]`
+//!   where the pool word IS `main`'s address.
 //! - **GOT-indexed** (what a modern `-no-pie` link supplies):
 //!   `ldr r0,[pc,#imm] ; ldr r0,[rN,r0]`, where the pool word is a `.got`-
 //!   relative offset and the slot at `.got + off` holds `main`'s address,
 //!   written by the linker with no dynamic relocation to find it by.
 //!
-//! The `bl __libc_start_main` is what makes the recovered word `main` rather
-//! than a plausible code address: the ARM procedure call standard puts the first
-//! argument in `r0`, and the last write to `r0` before that call is by
-//! definition the value the C runtime is being handed as `main`.
+//! The branch to the C runtime entry is what makes the recovered word `main`
+//! rather than a plausible code address: the ARM procedure call standard puts
+//! the first argument in `r0`, and the last write to `r0` before that branch is
+//! by definition the value the C runtime is being handed as `main`.
+//!
+//! The word is a code pointer, so its bit 0 is the AAELF mode bit: a `-mthumb`
+//! program stores `main | 1`. The entry is the even address and a set bit is a
+//! `TMode=1` paint there, the one `arm_markers` emits for an odd `STT_FUNC`
+//! and the PIE oracle emits for its relocated GOT slot (`thumb_entry_paints`).
+//! Without it the Thumb body decodes as A32 (`push.w` reads as `swimi`) and
+//! `main` decompiles to `halt_baddata()`.
 //!
 //! ## What it refuses
 //!
 //! - any image that is not a 32-bit ARM ELF, and any Thumb `_start` (`e_entry`
-//!   with bit 0 set) — glibc's ARM crt1 is A32 and the shapes above are A32
-//!   encodings;
-//! - an image with no PLT stub named `__libc_start_main` — a static link, or an
-//!   entry point that is not a C runtime, leaves the landmark absent and nothing
-//!   is claimed;
-//! - a `bl __libc_start_main` with no `ldr r0,[pc,#imm]` before it inside the
+//!   with bit 0 set) — both libcs' ARM crt1 is A32 and the shapes above are
+//!   A32 encodings;
+//! - an image with no PLT stub named `__libc_start_main` or `__uClibc_main` —
+//!   a static link, or an entry point that is not a C runtime, leaves the
+//!   landmark absent and nothing is claimed;
+//! - a branch to the stub with no `ldr r0,[pc,#imm]` before it inside the
 //!   `_start` window;
 //! - a recovered address outside every executable section, or one that already
 //!   carries a function symbol (whatever named it has the better name).
 
 use object::read::{Object, ObjectSection};
 
-use crate::pass::{AnalysisCtx, AnalysisOutput, AnalysisPass, Phase};
+use crate::pass::{AnalysisCtx, AnalysisOutput, AnalysisPass, ContextPaint, Phase};
 
 use super::{executable_sections, existing_function_addrs, in_executable_section};
 
-/// The name the `__libc_start_main` call site licenses — its first argument is
+/// The name the C runtime entry's call site licenses — its first argument is
 /// `main` by the C runtime's own contract.
 const MAIN: &str = "main";
 
-/// The import whose call site anchors the decode.
-const LIBC_START_MAIN: &[u8] = b"__libc_start_main";
+/// The imports whose branch anchors the decode: glibc's, and uClibc's
+/// (`crt1.S`: `ldr r0,=main; ldr r3,=_init; ldr ip,=_fini; b __uClibc_main`).
+const LIBC_START_MAINS: [&[u8]; 2] = [b"__libc_start_main", b"__uClibc_main"];
+
+const TMODE: &str = "TMode";
 
 /// How far past `e_entry` the crt1 window runs. glibc's ARM `_start` is under
 /// 0x40 bytes of code plus its pool; 0x80 covers both shapes with room and keeps
@@ -86,22 +97,47 @@ impl AnalysisPass for ArmLibcMainPass {
 
     fn run(&self, ctx: &AnalysisCtx) -> AnalysisOutput {
         let mut out = AnalysisOutput::default();
-        let Some(vma) = main_vma(ctx.file, ctx.bytes) else {
+        let Some(raw) = main_pointer(ctx.file, Some(ctx.bytes)) else {
             return out;
         };
+        let vma = raw & !1;
         out.entries.push(vma);
         out.entry_names.push((vma, MAIN.to_string()));
+        out.context_paints.extend(mode_paint(raw));
         out
     }
 }
 
-/// The VMA the non-PIE crt1 hands to `__libc_start_main`, once every refusal in
+/// The VMA the non-PIE crt1 hands to the C runtime entry, once every refusal in
 /// the module header has been applied. `None` means this pass contributes
 /// nothing and the commit is byte-identical to before.
 ///
 /// Visible to the sibling [`super::kuna_elfmain`], which parks the
 /// `int main(int, char **, char **)` prototype on the name this pass installs.
 pub(super) fn main_vma(file: &object::File, bytes: &[u8]) -> Option<u64> {
+    main_pointer(file, Some(bytes)).map(|raw| raw & !1)
+}
+
+/// The `TMode=1` paint for a Thumb `main`, for the Listing walk's
+/// `ContextPainter`, which has the object but not the image bytes: the PLT
+/// stubs come from the section table alone, so a sectionless image gets the
+/// paint from [`ArmLibcMainPass::run`] at the commit only.
+pub(crate) fn main_mode_paint(file: &object::File) -> Vec<ContextPaint> {
+    main_pointer(file, None).map_or_else(Vec::new, mode_paint)
+}
+
+/// The point paint a Thumb code pointer states for its even entry.
+fn mode_paint(raw: u64) -> Vec<ContextPaint> {
+    if raw & 1 == 0 {
+        return Vec::new();
+    }
+    vec![ContextPaint { addr: raw & !1, end: None, var: TMODE, value: 1 }]
+}
+
+/// The pool word `_start` hands to the C runtime entry as `main`, mode bit
+/// included, after the module header's refusals. `bytes` extends the PLT stub
+/// and function-symbol lookups to a sectionless image.
+fn main_pointer(file: &object::File, bytes: Option<&[u8]>) -> Option<u64> {
     if file.architecture() != object::Architecture::Arm {
         return None;
     }
@@ -114,19 +150,24 @@ pub(super) fn main_vma(file: &object::File, bytes: &[u8]) -> Option<u64> {
     let (sec_addr, data) = super::section_bytes_containing(file, entry)?;
     let start = (entry - sec_addr) as usize;
     let end = (start + WINDOW as usize).min(data.len());
-    let vma = decode_window(file, entry, data.get(start..end)?, stub)? & !1;
+    let raw = decode_window(file, entry, data.get(start..end)?, stub)?;
+    let vma = raw & !1;
     if vma == entry || !in_executable_section(&executable_sections(file), vma) {
         return None;
     }
-    if existing_function_addrs(file, bytes).binary_search(&vma).is_ok() {
+    let named = match bytes {
+        Some(bytes) => existing_function_addrs(file, bytes),
+        None => super::existing_function_addrs_for_file(file),
+    };
+    if named.binary_search(&vma).is_ok() {
         return None;
     }
-    Some(vma)
+    Some(raw)
 }
 
 /// Walk the `_start` window as A32 instructions, remembering the most recent
 /// `ldr r0,[pc,#imm]` and the instruction after it, and resolve that pair the
-/// moment the `bl` to `stub` is reached.
+/// moment the branch to `stub` is reached.
 fn decode_window(file: &object::File, entry: u64, window: &[u8], stub: u64) -> Option<u64> {
     let le = file.is_little_endian();
     let mut pool: Option<(u64, u32)> = None; // (pool word vma, next instruction)
@@ -138,7 +179,7 @@ fn decode_window(file: &object::File, entry: u64, window: &[u8], stub: u64) -> O
             let next =
                 window.get(off + 4..off + 8).map(|b| super::read_u32(b, le)).unwrap_or(0);
             pool = Some((pool_vma, next));
-        } else if bl_target(insn, addr) == Some(stub) {
+        } else if branch_target(insn, addr) == Some(stub) {
             let (pool_vma, next) = pool?;
             let word = read_word_at(file, pool_vma, le)?;
             return if is_ldr_reg_offset_r0(next) {
@@ -155,12 +196,14 @@ fn decode_window(file: &object::File, entry: u64, window: &[u8], stub: u64) -> O
     None
 }
 
-/// The address of the PLT stub the import table names `__libc_start_main`.
-fn libc_start_main_stub(file: &object::File, bytes: &[u8]) -> Option<u64> {
-    crate::loader::elf_plt::resolve_plt_imports(file, bytes)
-        .into_iter()
-        .find(|s| s.name == LIBC_START_MAIN)
-        .map(|s| s.addr)
+/// The address of the PLT stub the import table names `__libc_start_main` or
+/// `__uClibc_main`; from the section table alone without `bytes`.
+fn libc_start_main_stub(file: &object::File, bytes: Option<&[u8]>) -> Option<u64> {
+    let stubs = match bytes {
+        Some(bytes) => crate::loader::elf_plt::resolve_plt_imports(file, bytes),
+        None => crate::loader::elf_plt::resolve_from_sections(file),
+    };
+    stubs.into_iter().find(|s| LIBC_START_MAINS.contains(&s.name.as_slice())).map(|s| s.addr)
 }
 
 /// `ldr <rt>,[pc,#±imm12]` (A32): `cond 010 P U 0 W 1 1111 rt imm12` with
@@ -185,11 +228,12 @@ fn is_ldr_reg_offset_r0(insn: u32) -> bool {
     (insn & 0x0E50_F000) == 0x0610_0000 && (insn & 0x10) == 0
 }
 
-/// `bl <target>` (A32): `cond 1011 imm24`, the target `pc + (sign_extend(imm24)
-/// << 2)` with the ARM PC two instructions ahead. `blx` (`cond == 0xF`) is not
-/// accepted — a PLT stub is entered in A32 state.
-fn bl_target(insn: u32, addr: u64) -> Option<u64> {
-    if (insn >> 28) == 0xF || (insn >> 24) & 0xF != 0xB {
+/// `bl <target>` or `b <target>` (A32): `cond 101L imm24`, the target `pc +
+/// (sign_extend(imm24) << 2)` with the ARM PC two instructions ahead. glibc's
+/// crt1 calls the C runtime entry, uClibc's tail-jumps to it. `blx` (`cond ==
+/// 0xF`) is not accepted — a PLT stub is entered in A32 state.
+fn branch_target(insn: u32, addr: u64) -> Option<u64> {
+    if (insn >> 28) == 0xF || (insn >> 25) & 0x7 != 0b101 {
         return None;
     }
     let imm = ((insn & 0x00FF_FFFF) << 8) as i32 >> 6; // sign-extend imm24, <<2
@@ -219,6 +263,13 @@ mod tests {
         main_vma(&file, bytes.as_slice())
     }
 
+    fn pointer(name: &str) -> (Option<u64>, Vec<ContextPaint>, Vec<ContextPaint>) {
+        let bytes = fixture(name);
+        let file = object::File::parse(bytes.as_slice()).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let raw = main_pointer(&file, Some(&bytes));
+        (raw, raw.map_or_else(Vec::new, mode_paint), main_mode_paint(&file))
+    }
+
     /// The headline shape: the classic `crt1.o` hands `main` over in a literal
     /// pool word, and nothing in the image relocates it.
     #[test]
@@ -231,6 +282,22 @@ mod tests {
     #[test]
     fn claims_main_from_a_statically_filled_got_slot() {
         assert_eq!(claim("armlibcmain_got_le32"), Some(0x10518));
+    }
+
+    /// uClibc's crt1 (`armuclibcmain_le32`): `_start` tail-jumps to
+    /// `__uClibc_main` with `b`, and the pool word carries the Thumb bit, so
+    /// `main` is the even address with a `TMode=1` paint there — from the pass
+    /// and from the object-only lookup the Listing walk's painter uses alike.
+    #[test]
+    fn claims_a_thumb_main_handed_to_uclibc_main_with_a_plain_branch() {
+        assert_eq!(claim("armuclibcmain_le32"), Some(0x10180));
+        let (raw, paints, walk_paints) = pointer("armuclibcmain_le32");
+        assert_eq!(raw, Some(0x10181));
+        let paint = ContextPaint { addr: 0x10180, end: None, var: "TMode", value: 1 };
+        assert_eq!(paints, vec![paint]);
+        assert_eq!(walk_paints, vec![paint]);
+        // An A32 `main` (the glibc fixtures) paints nothing.
+        assert_eq!(pointer("armlibcmain_le32"), (Some(0x103dc), Vec::new(), Vec::new()));
     }
 
     /// The refusal that keeps this off the PIE ARM images oracle 4 already
@@ -264,9 +331,11 @@ mod tests {
         // r12, not r0.
         assert_eq!(ldr_literal(0xe59f_c024, 0x8368, 0), None);
         // bl 0x8320 at 0x838c (a backwards branch).
-        assert_eq!(bl_target(0xebff_ffe3, 0x838c), Some(0x8320));
+        assert_eq!(branch_target(0xebff_ffe3, 0x838c), Some(0x8320));
+        // b 0x10150 at 0x10164 (uClibc's tail jump).
+        assert_eq!(branch_target(0xeaff_fff9, 0x10164), Some(0x10150));
         // blx is not a PLT-stub entry.
-        assert_eq!(bl_target(0xfbff_ffe3, 0x838c), None);
+        assert_eq!(branch_target(0xfbff_ffe3, 0x838c), None);
         // ldr r0,[r10,r0] — the GOT index.
         assert!(is_ldr_reg_offset_r0(0xe79a_0000));
         // ldr r3,[r10,r3] writes r3, not r0.

@@ -679,15 +679,17 @@ fn collect_data_sym<'a>(
     if sym.is_undefined() {
         return;
     }
-    let size = sym.size();
-    if size == 0 {
-        return;
-    }
     let name = match sym.name_bytes() {
         Ok(n) if !n.is_empty() => crate::loader::elf_plt::strip_version(n),
         _ => return,
     };
-    if name.is_empty() {
+    collect_data_name(name, addr, sym.size(), out, seen, mode);
+}
+
+/// [`collect_data_sym`] for a defined symbol already reduced to its name, address
+/// and `st_size` (the segment reader's view of a sectionless image's `.dynsym`).
+fn collect_data_name(name: Vec<u8>, addr: u64, size: u64, out: &mut Vec<DataSym>, seen: &mut HashSet<u64>, mode: NameChars) {
+    if size == 0 || name.is_empty() {
         return;
     }
     // (kuna `symbolnamechars`, GH-340) A data symbol's name reaches emitted C
@@ -917,6 +919,14 @@ impl ObjectLoadImage {
         let mut segment_info: Vec<SectionInfo> = Vec::new();
         let mut executable_segments = Vec::new();
         let mut inaccessible_segments = Vec::new();
+        let nobits_code: Vec<(u64, u64)> = file
+            .sections()
+            .filter(|s| {
+                s.kind() == object::SectionKind::UninitializedData
+                    && matches!(s.flags(), object::SectionFlags::Elf { sh_flags } if sh_flags & u64::from(object::elf::SHF_EXECINSTR) != 0)
+            })
+            .map(|s| (s.address(), s.size()))
+            .collect();
         for seg in file.segments() {
             let vma = seg.address();
             if matches!(seg.flags(), SegmentFlags::MachO { initprot: 0, .. }) && seg.size() != 0 {
@@ -943,7 +953,20 @@ impl ObjectLoadImage {
             // its file-time contents are not its run-time contents, so handing
             // out zeroes there would put 36 KB of `add [eax],al` into the
             // instruction stream in place of the honest "unpack first".
-            let memsz = if bits & section_flags::CODE != 0 { 0 } else { seg.size() };
+            //
+            // (kuna, `elf-bss-plt`) That guard is about a region with NO file
+            // bytes. An ELF `PT_LOAD` with file bytes whose `p_memsz` tail holds a
+            // `SHT_NOBITS` section the image flags executable — on PPC32
+            // `-mbss-plt` the `.plt` the dynamic linker fills with the stubs — is
+            // mapped like a data segment's tail: the process maps it, and the
+            // slots in it are named entries. A sectionless image or a plain
+            // `.bss` tail of an executable segment keeps the guard.
+            let elf_zero_fill_tail = matches!(seg.flags(), SegmentFlags::Elf { .. })
+                && !data.is_empty()
+                && nobits_code.iter().any(|&(addr, size)| {
+                    addr >= vma && addr.saturating_add(size) <= vma.saturating_add(seg.size())
+                });
+            let memsz = if bits & section_flags::CODE != 0 && !elf_zero_fill_tail { 0 } else { seg.size() };
             if data.is_empty() && memsz == 0 {
                 continue;
             }
@@ -1199,6 +1222,37 @@ impl ObjectLoadImage {
                 funcsyms.push(FuncSym { addr, name, size });
             } else if is_elf {
                 aliases.push(FuncSym { addr, name, size });
+            }
+        }
+
+        // The same table without a section table: `object` reads `.dynsym` as a
+        // section, so a sectionless image (`e_shnum == 0`, an `sstrip`ped
+        // executable) has its defined functions and objects read off
+        // `DT_SYMTAB` through the `PT_LOAD` map instead, the way the run-time
+        // loader finds them.
+        if is_elf && file.sections().next().is_none() {
+            const STT_OBJECT: u8 = 1;
+            const STT_FUNC: u8 = 2;
+            for sym in crate::loader::elf_dynseg::dynamic_symbols(bytes) {
+                if !sym.in_section() {
+                    continue;
+                }
+                match sym.kind() {
+                    STT_OBJECT => {
+                        collect_data_name(sym.name, sym.value, sym.size, &mut datasyms, &mut seen_data, namechars)
+                    }
+                    STT_FUNC => {
+                        let addr = elfv1.code_address(sym.value);
+                        elf_functions.definitions.insert(if arm32_decoder { addr & !1 } else { addr });
+                        let name = demangle_funcsym_name(sym.name, namechars);
+                        if seen.insert(addr) {
+                            funcsyms.push(FuncSym { addr, name, size: sym.size });
+                        } else {
+                            aliases.push(FuncSym { addr, name, size: sym.size });
+                        }
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -3343,6 +3397,29 @@ mod tests {
         }
     }
 
+    /// (kuna, `elf-bss-plt`) A PPC32 BSS-PLT entry is a mapped zero word the
+    /// dynamic linker overwrites with the stub: named so a `bl` to it renders
+    /// the import, reported as an import slot so no whole-binary run decompiles it.
+    #[test]
+    fn a_ppc32_bss_plt_entry_is_a_mapped_import_slot() {
+        use kuna_sleigh::loadimage::LoadImage;
+        let path = format!("{}/tests/fixtures/dataptrs_arch_ppc32_bssplt.so", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).expect("fixture");
+        let m = manager();
+        let ram = Rc::clone(m.get_space_by_name("ram").unwrap());
+        let mut img = ObjectLoadImage::from_bytes(&path, &bytes).expect("load the shared object");
+        img.attach_to_space(Rc::clone(&ram));
+        // `.plt` is NOBITS at 0x201c inside the RWE `PT_LOAD` (0x1f6c, filesz 0xb0,
+        // memsz 0x104); its one `R_PPC_JMP_SLOT` is the first entry, 0x201c + 72.
+        assert_eq!(img.import_slot_ranges(), [(0x2064, 0x206c)]);
+        assert!(
+            img.func_symbols().iter().any(|(addr, name)| *addr == 0x2064 && name == "audit_export"),
+            "the entry keeps its function symbol for call naming"
+        );
+        let got = img.load(8, &Address::new(Rc::clone(&ram), 0x2064)).expect("the zero-fill tail is mapped");
+        assert_eq!(got, vec![0; 8], "no stub bytes in the file");
+    }
+
     /// (kuna, `pe-zero-filled-data`) A PE section that declares more RAM than
     /// the file backs maps its whole `VirtualSize`: the file extent reads back
     /// its own bytes, the tail past `SizeOfRawData` reads back zeroes, and the
@@ -3383,7 +3460,9 @@ mod tests {
 
     /// The same for an ELF `.bss`: `p_memsz` past `p_filesz` is mapped memory,
     /// not a hole, so a read there answers zeroes instead of DataUnavail — and
-    /// the tail of an *executable* segment stays a hole, because there its
+    /// the tail of an *executable* segment stays a hole unless an executable
+    /// `SHT_NOBITS` section lives in it (a PPC32 BSS-PLT:
+    /// `a_ppc32_bss_plt_entry_is_a_mapped_import_slot`), because there its
     /// file-time zeroes are not what runs.
     #[test]
     fn an_elf_bss_tail_reads_as_zeroes() {
@@ -3412,6 +3491,22 @@ mod tests {
             matches!(err, KunaError::DataUnavail { .. }),
             "an executable segment's tail is not materialised as code; got {err:?}"
         );
+    }
+
+    /// An executable ELF segment with NO file bytes (`p_filesz` 0 under a
+    /// non-zero `p_memsz`) is a packer's staging area and stays a hole.
+    #[test]
+    fn a_packers_executable_staging_area_stays_unmapped() {
+        use kuna_sleigh::loadimage::LoadImage;
+        let mut bytes = build_elf64(0x401000, &[0x55, 0x48, 0x89, 0xe5], None);
+        bytes[96..104].copy_from_slice(&0u64.to_le_bytes()); // p_filesz
+        bytes[104..112].copy_from_slice(&64u64.to_le_bytes()); // p_memsz
+        let m = manager();
+        let ram = Rc::clone(m.get_space_by_name("ram").unwrap());
+        let mut img = ObjectLoadImage::from_bytes("t.elf", &bytes).expect("load the ELF");
+        img.attach_to_space(Rc::clone(&ram));
+        let err = img.load(4, &Address::new(Rc::clone(&ram), 0x401000)).unwrap_err();
+        assert!(matches!(err, KunaError::DataUnavail { .. }), "no file bytes, no mapping: {err:?}");
     }
 
     /// (kuna) A read past the end of a mapped segment is answered only from
@@ -3661,6 +3756,75 @@ mod tests {
         assert!(starts.contains(&0x411040), "puts GOT slot 0x411040 in {ranges:?}");
         assert!(starts.contains(&0x411044), "printf GOT slot 0x411044 in {ranges:?}");
         assert!(!starts.contains(&0x41103c), "__gmon_start__ has no stub: {ranges:?}");
+    }
+
+    /// A non-PIC MIPS executable's imports are its `.plt` entries, named from
+    /// the `R_MIPS_JUMP_SLOT` map like every other architecture's, beside the
+    /// `.MIPS.stubs` stub of the import only PIC code calls; the same names come
+    /// off `PT_DYNAMIC` when the section table is gone.
+    #[test]
+    fn mips_plt_entries_resolve_to_named_functions() {
+        for image in ["mipsplt_gnu_be", "mipsplt_gnu_be_sectionless"] {
+            let syms = fixture_funcsyms(image);
+            for (addr, want) in [(0x400560u64, "hook"), (0x400570, "foo"), (0x400580, "bar"), (0x400510, "baz")] {
+                assert_eq!(syms.get(&addr).map(String::as_str), Some(want), "{image} at {addr:#x}");
+            }
+        }
+        let syms = fixture_funcsyms("mipsplt_lld_be");
+        for (addr, want) in [(0x20490u64, "hook"), (0x204a0, "foo"), (0x204b0, "bar")] {
+            assert_eq!(syms.get(&addr).map(String::as_str), Some(want), "lld at {addr:#x}");
+        }
+        assert!(!syms.values().any(|n| n == "baz" || n == "qux"), "no code address names a stubless import: {syms:?}");
+    }
+
+    /// A global GOT slot the linker left 0 for an import that owns a PLT entry
+    /// reads that entry once loaded, and is constant; a 0 slot with no entry in
+    /// the image stays an unwritten import slot.
+    #[test]
+    fn mips_zero_got_slots_of_plt_imports_are_written_and_constant() {
+        let path = format!("{}/tests/fixtures/mipsplt_lld_be", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).unwrap();
+        let m = manager();
+        let ram = Rc::clone(m.get_space_by_name("ram").unwrap());
+        let mut img = ObjectLoadImage::from_bytes(&path, &bytes).unwrap();
+        img.attach_to_space(Rc::clone(&ram));
+        let words = img.load(20, &Address::new(Rc::clone(&ram), 0x304f8)).unwrap();
+        let read = |i: usize| u32::from_be_bytes(words[i * 4..i * 4 + 4].try_into().unwrap());
+        assert_eq!((read(0), read(1), read(2), read(3), read(4)), (0x204a0, 0x204b0, 0, 0, 0));
+        assert_eq!(img.dynreloc_const_ranges(), &[(0x304f8u64, 0x304fbu64), (0x304fc, 0x304ff)]);
+        assert_eq!(img.import_slot_ranges(), &[(0x30500u64, 0x30504u64), (0x30504, 0x30508), (0x30508, 0x3050c)]);
+    }
+
+    /// A sectionless MIPS image names the functions and objects its `DT_SYMTAB`
+    /// defines, as the sectioned image does from `.dynsym`.
+    #[test]
+    fn sectionless_mips_image_names_its_dynamic_symbols() {
+        let path = format!("{}/tests/fixtures/mipsgot_gcc_be.so", env!("CARGO_MANIFEST_DIR"));
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0x20..0x24].fill(0);
+        bytes[0x2e..0x34].fill(0);
+        let file = object::File::parse(&*bytes).unwrap();
+        assert!(file.sections().next().is_none() && file.dynamic_symbols().next().is_none());
+        drop(file);
+        let m = manager();
+        let ram = Rc::clone(m.get_space_by_name("ram").unwrap());
+        let mut img = ObjectLoadImage::from_bytes(&path, &bytes).unwrap();
+        img.attach_to_space(Rc::clone(&ram));
+        img.open_symbols();
+        let mut names = std::collections::HashMap::new();
+        loop {
+            let mut rec = LoadImageFunc::default();
+            if !img.get_next_symbol(&mut rec) {
+                break;
+            }
+            names.insert(String::from_utf8_lossy(&rec.name).into_owned(), rec.address.get_offset());
+        }
+        let sectioned = fixture_funcsyms("mipsgot_gcc_be.so");
+        for want in ["add64", "c_add", "c_calls", "puts"] {
+            let addr = names.get(want).copied().unwrap_or_else(|| panic!("{want} in {names:?}"));
+            assert_eq!(sectioned.get(&addr).map(String::as_str), Some(want), "{want}");
+        }
+        assert!(img.datasyms.iter().any(|d| d.name == b"gdata"), "{:?}", img.datasyms);
     }
 
     #[test]

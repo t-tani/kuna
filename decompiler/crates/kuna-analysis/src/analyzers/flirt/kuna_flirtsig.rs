@@ -273,8 +273,9 @@ fn var32(out: &mut Vec<u8>, v: u32) {
     }
 }
 
-/// The processor id a signature header carries for an architecture.
-fn processor_id(architecture: Architecture) -> Option<u8> {
+/// The processor id a signature header carries for an architecture
+/// (`PLFM_*`; the same id for the 32- and 64-bit members of a family).
+pub(super) fn processor_id(architecture: Architecture) -> Option<u8> {
     Some(match architecture {
         Architecture::I386 | Architecture::X86_64 | Architecture::X86_64_X32 => 0,
         Architecture::Mips | Architecture::Mips64 => 12,
@@ -284,6 +285,19 @@ fn processor_id(architecture: Architecture) -> Option<u8> {
         Architecture::Riscv32 | Architecture::Riscv64 => 72,
         _ => return None,
     })
+}
+
+/// The processor a signature header's id names, as a load note spells it.
+pub(super) fn processor_name(id: u8) -> String {
+    match id {
+        0 => "x86".into(),
+        12 => "MIPS".into(),
+        13 => "ARM".into(),
+        15 => "PowerPC".into(),
+        23 => "SPARC".into(),
+        72 => "RISC-V".into(),
+        other => format!("processor {other}"),
+    }
 }
 
 /// The header's file-type mask: the executable formats objects of `format`

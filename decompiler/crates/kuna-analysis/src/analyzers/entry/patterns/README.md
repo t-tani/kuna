@@ -20,7 +20,7 @@ default-off) — see `mod.rs`'s module doc.
 | `ARM_LE_patterns.xml` / `ARM_BE_patterns.xml` | `ARM/data/patterns/` | ARM (LE wired) |
 | `riscv_gc_patterns.xml` | `RISCV/data/patterns/` | RISC-V |
 | `MIPS_LE_patterns.xml` / `MIPS_BE_patterns.xml` | `MIPS/data/patterns/` | MIPS |
-| `PPC_LE_patterns.xml` / `PPC_BE_patterns.xml` | `PowerPC/data/patterns/` | PowerPC (∅: all `<possiblefuncstart/>`) |
+| `PPC_LE_patterns.xml` / `PPC_BE_patterns.xml` | `PowerPC/data/patterns/` | PowerPC (32: the `<possiblefuncstart/>` patternpairs are admitted, see `for_arch`; 64: ∅) |
 
 ## Scope
 
@@ -30,10 +30,14 @@ an unconditional `<funcstart/>`, and a bare `<pattern>` with an unconditional
 / `<possiblefuncstart/>` / `thunk` / `label` / `section` rules need a
 `PseudoDisassembler`/`Listing` the analyzer tier does not have — a documented LOSS
 (the same wall `s1_entry`'s module docs and `noreturn.rs` record). Arches whose
-patternpairs are entirely `<possiblefuncstart/>` (AArch64, PowerPC) therefore yield
+patternpairs are entirely `<possiblefuncstart/>` (AArch64, PowerPC 64) therefore yield
 an empty set; their XMLs are kept (parsed, cached) so a future confirmation-machinery
-port can use them without re-vendoring. The upstream `patternconstraints.xml`
-language→file dispatch is replaced by `for_arch` (selection by `object`
-architecture + endianness); the PLT-thunk `*_prepatterns.xml`
+port can use them without re-vendoring. The one exception is PowerPC 32, whose
+`<possiblefuncstart/>` patternpairs (a `blr`/`b` terminator before a `stwu r1` /
+`mfspr rX,LR` opener) are admitted: on a fixed-width ISA the match on the 4-byte
+grid already is the "does this disassemble" confirmation, and the recursive-descent
+walk decodes every seed (`for_arch` documents the measurement). The upstream
+`patternconstraints.xml` language→file dispatch is replaced by `for_arch` (selection
+by `object` architecture + endianness); the PLT-thunk `*_prepatterns.xml`
 (`FunctionStartPreFuncAnalyzer`, `thunk="true"`) and the jump-table
 `ARM_switch_patterns.xml` are out of scope and not vendored.

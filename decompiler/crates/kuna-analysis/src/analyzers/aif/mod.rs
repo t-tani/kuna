@@ -125,6 +125,7 @@ pub(crate) mod kuna_frameflow;
 pub mod kuna_framereplay;
 mod kuna_thumbframes;
 mod kuna_sparcprologue;
+mod kuna_ppcprologue;
 pub(crate) use kuna_framecache::ArmFrames;
 pub mod kuna_ptrentry;
 use crate::pass::{AnalysisCtx, AnalysisOutput, AnalysisPass, Phase};
@@ -910,7 +911,7 @@ pub(crate) fn run_aif_sharing(
     aifpoolslide: Option<&kuna_decomp::architecture::Architecture>,
     memo: Option<&Rc<crate::listing::kuna_decodememo::DecodeMemo>>,
 ) -> Vec<u64> {
-    let _probe = arm_gap_probe_scope(translate);
+    let _probe = gap_probe_scope(translate);
     let poolslide = aifpoolslide.map(|arch| (arch, Rc::clone(&code_space)));
     let mut decoder = GapDecoder::new(translate, code_space, exec_ranges);
     decoder.share(memo);
@@ -935,7 +936,7 @@ pub(crate) fn run_aif_after_frames(
     mut straight_line: Option<&mut BTreeSet<u64>>,
     memo: Option<&Rc<crate::listing::kuna_decodememo::DecodeMemo>>,
 ) -> Vec<u64> {
-    let _probe = arm_gap_probe_scope(translate);
+    let _probe = gap_probe_scope(translate);
     let poolslide = aifpoolslide.map(|arch| (arch, Rc::clone(&code_space)));
     let mut decoder = GapDecoder::new(translate, code_space, listing.exec_ranges());
     decoder.share(memo);
@@ -952,13 +953,31 @@ pub(crate) fn run_aif_after_frames(
     entries
 }
 
-/// Probe ARM gaps without publishing their modes; local IT state remains active.
-pub(crate) fn arm_gap_probe_scope(
+/// The decode-mode context variables a speculative decode must never publish:
+/// ARM's `TMode` (an interworking `blx` globalsets its callee's mode) and
+/// MIPS' `ISA_MODE` (`jalx` globalsets MIPS16 at its target, and any
+/// big-endian ASCII word whose first byte is `t`..`w` decodes as one).
+const DECODE_MODE_VARIABLES: [&[u8]; 2] = [b"TMode", b"ISA_MODE"];
+
+/// Probe gaps against a private context copy that publishes no decode mode;
+/// local IT state remains active. The scope is kept whether or not the spec
+/// has a mode variable: the restore on drop is what keeps a gap decode's
+/// `globalset` out of the live database. Without it a sectionless MIPS BE
+/// image whose string table precedes its code had every function decompile
+/// to `halt_baddata()` once the walk read one `..t\0..` word as `jalx`.
+pub(crate) fn gap_probe_scope(
     translate: &dyn Translate,
 ) -> Option<kuna_sleigh::kuna_contextscope::ContextScope<'_>> {
     let scope = translate.context_scope()?;
-    scope.protect_variable(b"TMode").ok()?;
+    protect_decode_modes(&scope);
     Some(scope)
+}
+
+/// Pin every decode-mode variable the spec defines inside `scope`.
+pub(crate) fn protect_decode_modes(scope: &kuna_sleigh::kuna_contextscope::ContextScope<'_>) {
+    for name in DECODE_MODE_VARIABLES {
+        let _ = scope.protect_variable(name);
+    }
 }
 
 #[cfg(test)]
@@ -1183,6 +1202,9 @@ fn aif_candidates(
                     if let Some(prefix) = kuna_sparcprologue::prefix(decoder, listing, &claimed, entry) {
                         body.extend([prefix, prefix + 4]);
                         entry = prefix;
+                    } else if let Some(prefix) = kuna_ppcprologue::prefix(decoder, listing, &claimed, entry) {
+                        body.extend((prefix..entry).step_by(4));
+                        entry = prefix;
                     }
                 }
             }
@@ -1406,7 +1428,7 @@ pub(crate) fn raw_arm_frames(
 
     let context = translate.context_scope();
     if let Some(scope) = &context {
-        let _ = scope.protect_variable(b"TMode");
+        protect_decode_modes(scope);
     }
     let little = !translate.is_big_endian();
     let mut decoder = GapDecoder::new(translate, code_space, exec_ranges);
@@ -1495,7 +1517,7 @@ pub(crate) fn arm_frame_prefixes(
     let context = frame_context.map(|scope| scope.probe_original())
         .or_else(|| translate.context_scope());
     if let Some(scope) = &context {
-        let _ = scope.protect_variable(b"TMode");
+        protect_decode_modes(scope);
     }
     let mut decoder = GapDecoder::new(translate, code_space, listing.exec_ranges());
     decoder.frame_probe = true;

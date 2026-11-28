@@ -852,6 +852,22 @@ CFG passes take: Bash's `declare_internal` declines 18 times in one `kuna
 decompile`, and each attempt strands a component within its first ~100 of
 ~800 rounds.
 
+Within a round the live graph does not change — every schema that changes it
+returns to the round loop at once — so what a round reads of the graph more
+than once is read once (`region_structurer.rs (RoundMemo)`): the natural-loop
+body of each head (`natural_loop_body`, which the head ordering, the
+switch-bodied test, the switch-loop fold, the loop refinement and the
+virtualizer's protected set all ask for), the front-leaf address of each
+component (`component_addr`), and the live components at each front-leaf
+address (`components_at`), which lets `refine_loop_edges` collect a region
+loop's body from the loop's own address set rather than by scanning every
+component for every head. The memo is cleared at the top of each round and
+changes no answer; it only bounds a round at the loops' sizes instead of
+`heads × components`. That is what a cyclic knot costs: glibc's `vfscanf`
+(≈7000 instructions, four jump tables into shared case bodies, 35 live loop
+heads) declines 24 times in one `kuna decompile`, each attempt after 400–600
+rounds, and those attempts were 60% of the function's time.
+
 **Edge virtualization and its ordering.** When forced to emit a goto, the
 choice of edge is the whole quality game. Candidates are every structured,
 non-self out-edge of a live component (edges inside a mid-fold switch-loop

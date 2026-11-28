@@ -630,3 +630,25 @@ fn an_exception_that_does_not_come_back_leaves_the_next_function_alone() {
         assert!(body(&all, "sub_56c").contains(v), "{extra:?}: {all}");
     }
 }
+
+/// A stripped `-mthumb` uClibc executable (`armuclibcmain_le32.py`): the A32
+/// `_start` hands a Thumb `main` (pool word `0x10181`) to `__uClibc_main` with
+/// a plain `b`; `main` opens with a prologue the Thumb pattern pairs match and
+/// calls, with `bl`, the Thumb leaf at 0x10174 that nothing else names; the
+/// one exported function `helper` is Thumb; `DT_FINI` names an A32 `bx lr`
+/// placed after it. By default every function decodes in its own mode: `main`
+/// and the leaf in Thumb below the symbol's paint, `_fini` in A32 above it.
+/// With the walk's own modes off the leaf, below every paint, reads A32.
+#[test]
+fn a_thumb_main_handed_to_uclibc_main_is_walked_in_thumb() {
+    let path = fixture("armuclibcmain_le32");
+    let exe = path.to_str().unwrap();
+    let all = kuna(&["decompile-all", exe]);
+    assert!(!all.contains("halt_"), "{all}");
+    assert!(body(&all, "main").contains("sub_10174();"), "{all}");
+    assert!(body(&all, "sub_10174").contains("return 0x2a;"), "{all}");
+    assert!(body(&all, "helper").contains("return 7;"), "{all}");
+    assert!(all.contains("// Function: _DT_FINI"), "{all}");
+    let off = run(&["decompile-all", exe], &WALK_OFF);
+    assert!(!off.contains("return 0x2a;"), "{off}");
+}

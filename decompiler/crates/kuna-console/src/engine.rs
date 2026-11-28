@@ -827,7 +827,9 @@ impl ConsoleProgram {
 
     /// The loader's header-tolerance notes for this image (a section table it
     /// dropped, a DOS magic it repaired, a data-directory count it clamped), in
-    /// the order they were applied. Empty for a well-formed image.
+    /// the order they were applied, then the analysis passes' notes about an
+    /// input they were given and did not use (`AnalysisOutput::notes`), once
+    /// the commit has run. Empty for a well-formed image.
     pub fn load_notes(&self) -> &[String] {
         &self.load_notes
     }
@@ -2817,6 +2819,12 @@ impl ConsoleProgram {
         size: int4,
     ) -> KunaResult<String> {
         let _load = self.arch().load_scope();
+        // An odd address on ARM32 is the caller stating the mode bit the way
+        // a symbol table does: the body lives at the even VMA and decodes as
+        // Thumb. The symbol is keyed by the even address; the mode is written
+        // to the context database there, where the flow walk carries it on,
+        // so a function only a code pointer names is not decoded as A32.
+        let thumb = self.is_arm32() && addr.get_offset() & 1 == 1;
         let addr = match addr.get_space() {
             Some(space) => Address::new(
                 std::rc::Rc::clone(space),
@@ -2824,6 +2832,10 @@ impl ConsoleProgram {
             ),
             None => addr,
         };
+        if thumb {
+            let at = addr.clone();
+            self.arch().with_context_db_mut(|db| db.set_variable(b"TMode", &at, 1))?;
+        }
         let pending = PendingFunction {
             entry: self.isa_bit_cleared(addr.get_offset()),
             size: u64::try_from(size).ok().filter(|&size| size > 0),
@@ -3438,6 +3450,7 @@ impl ConsoleProgram {
         suppress_pdb_interior_entries(self.arch(), &code_space, &mut merged);
         merged.context_paints.extend(input_context_paints);
         self.fid_databases = std::mem::take(&mut merged.fid_databases);
+        self.load_notes.append(&mut merged.notes);
         let committed = commit_analysis_output(self, &code_space, merged, zero_size_data_names);
         self.stash_float_scan();
         committed

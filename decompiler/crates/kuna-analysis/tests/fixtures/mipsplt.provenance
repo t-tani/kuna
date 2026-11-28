@@ -1,0 +1,65 @@
+mipsplt_gnu_be, mipsplt_lld_be, mipsplt_gnu_be_sectionless, mipsgot_static_be
+-- the MIPS o32 executable shapes whose imports are not carried by a
+`.MIPS.stubs` walk (decompiler/crates/kuna-analysis/src/loader/elf_plt.rs,
+kuna_mipsgot.rs, kuna_elfgotimports.rs, elf_dynseg.rs).
+
+What they are
+  Source: mipsplt.c (PART 1 non-PIC, PART 2 PIC, PART 3 static) and
+  mipsplt_lib.c (the shared object the first two import from). Big-endian.
+
+  mipsplt_gnu_be    GNU ld: `.plt` entries hook/foo/bar at 0x400560/70/80
+                    (R_MIPS_JUMP_SLOT in .got.plt), foo's PIC call through
+                    local GOT entry 2 holding its PLT entry, baz through the
+                    `.MIPS.stubs` stub at 0x400510 (global slot 0x4105e8),
+                    qux (address-taken, PIC-only) and gvar through global
+                    slots 0x4105e0/0x4105e4 holding 0. DT_MIPS_LOCAL_GOTNO 4,
+                    DT_MIPS_GOTSYM 6, DT_MIPS_SYMTABNO 9, DT_PLTGOT 0x4105d0.
+  mipsplt_lld_be    lld, the layout binutils <= 2.2x also emits (a shape
+                    every 2010s MIPS firmware tree carries): no lazy stubs,
+                    `.plt` entries hook/foo/bar at 0x20490/a0/b0, and the
+                    global window 0x304f8.. = foo, bar, baz, gvar, qux, every
+                    slot 0 -- foo and bar own a PLT entry, baz and qux none.
+                    DT_MIPS_LOCAL_GOTNO 2, DT_MIPS_GOTSYM 2, DT_PLTGOT 0x304f0.
+  mipsplt_gnu_be_sectionless
+                    mipsplt_gnu_be with its section-header table removed the
+                    way `sstrip` does: e_shoff/e_shentsize/e_shnum/e_shstrndx
+                    zeroed and the file cut at the end of the last PT_LOAD.
+                    Same addresses as mipsplt_gnu_be.
+  mipsgot_static_be PART 3 linked `-static`: no PT_DYNAMIC, a `.got` at
+                    0x4101c0 (0x14 bytes: resolver word, module word, sfoo,
+                    the data page, sbar) the linker resolved; sbar at
+                    0x400118 calls sfoo through `lw t9,-0x7fe8(gp)`.
+
+Why they are vendored
+  CI has no MIPS toolchain, and the assertions read exact GOT layouts.
+
+Where they came from
+  Ubuntu mips-linux-gnu-gcc 12.4.0, GNU ld 2.42, rust-lld (LLVM 21, the
+  Rust 1.97 toolchain's):
+
+      mips-linux-gnu-gcc -EB -O2 -fPIC -c mipsplt_lib.c -o lib.o
+      mips-linux-gnu-gcc -EB -O2 -mno-abicalls -fno-pic -c -DPART=1 mipsplt.c -o p1.o
+      mips-linux-gnu-gcc -EB -O2 -fPIC -mabicalls -c -DPART=2 mipsplt.c -o p2.o
+      mips-linux-gnu-gcc -EB -shared -nostdlib -Wl,--build-id=none -o libmipsplt_gnu.so lib.o
+      mips-linux-gnu-gcc -EB -nostdlib -Wl,--build-id=none -Wl,-e,__start \
+          -o mipsplt_gnu_be p1.o p2.o ./libmipsplt_gnu.so
+      rust-lld -flavor gnu -m elf32btsmip -shared --build-id=none -o libmipsplt_lld.so lib.o
+      rust-lld -flavor gnu -m elf32btsmip --build-id=none -e __start \
+          -o mipsplt_lld_be p1.o p2.o libmipsplt_lld.so
+      mips-linux-gnu-objcopy --remove-section .gnu.attributes mipsplt_lld_be
+          (lld writes a malformed .gnu.attributes the loader refuses; the
+          .MIPS.abiflags it keeps carries the same FP ABI)
+      mips-linux-gnu-gcc -EB -O2 -fPIC -mabicalls -static -nostdlib -Wl,--build-id=none \
+          -Wl,-e,__start -DPART=3 mipsplt.c -o mipsgot_static_be
+      python3 -c 'import struct; b = bytearray(open("mipsplt_gnu_be", "rb").read());
+          phoff, = struct.unpack_from(">I", b, 0x1c); n, = struct.unpack_from(">H", b, 0x2c);
+          end = max(o + s for t, o, _, _, s in (struct.unpack_from(">IIIII", b, phoff + 32 * i) for i in range(n)) if t == 1);
+          struct.pack_into(">I", b, 0x20, 0); struct.pack_into(">HHH", b, 0x2e, 0, 0, 0);
+          open("mipsplt_gnu_be_sectionless", "wb").write(bytes(b[:end]))'
+
+  sha256:
+    54a7444c0c9fe4bf64c3517a178f6b3652cce7ea464fc2d1a56391af6d7930bf  mipsplt_gnu_be
+    d461961a5e5843b08235fd8e8cc5fe754c85e721033ab6d6626ecbb081ab517d  mipsplt_lld_be
+    9d0a0fc556e25934b459818f50aca70e347483de03e19a0e18ac186997703855  mipsplt_gnu_be_sectionless
+    7a4d0b5ba4046964ee9560b870e617da3d6271f25309469c93818027facb51af  mipsgot_static_be
+  Never executed.

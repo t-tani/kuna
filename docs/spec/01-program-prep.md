@@ -718,7 +718,8 @@ size can never shadow real content, and the trim only ever shortens the *tail*:
 segments an image stacks at one address (a COFF `.obj` read through the linked
 path described later in this section) map exactly what they mapped before.
 
-The tail is recorded only for a segment the image marks as **data**. An
+The tail is recorded only for a segment the image marks as **data**, with one
+ELF exception below. An
 executable uninitialized region is a packer's staging area — `UPX0` is
 `VirtualSize` `0x9000` over `SizeOfRawData` `0`, executable — and its file-time
 contents are not its run-time contents, so materializing zeroes there does not
@@ -726,10 +727,24 @@ recover the code, it feeds 36 KB of `add [eax],al` to the flow walk of §1.6 in
 place of the honest `DataUnavail` that stops it. Measured on the in-repo UPX PE:
 without the carve-out, the packed entry stops reporting `Unable to load 512
 bytes` and decompiles to 16,883 lines in 19.6 s, where the answer that helps is
-`kuna unpack`. The consequence is that an image whose only load segment is `RWX`
-does not get its `.bss` read either; that is the conservative direction, and the
-address still resolves through the section walk, which has always described the
-whole footprint.
+`kuna unpack`. The address still resolves through the section walk, which has
+always described the whole footprint.
+
+(kuna, `elf-bss-plt`) **An ELF executable segment with file bytes maps its
+zero-fill tail too.** The staging-area guard is about a region with *no* file
+bytes. An ELF `PT_LOAD` whose `p_memsz` exceeds a non-empty `p_filesz` is the
+linker's zero-fill tail — `.sbss`/`.bss`, and on a PPC32 `-mbss-plt` link the
+`.plt` itself, a `SHT_NOBITS` table the dynamic linker fills with the stubs —
+which the process maps whatever the segment's execute bit says; the segment is
+`RWE` only because `.plt` is `WAX`. Such a tail reads as zeroes like a data
+segment's; a segment with `p_filesz` 0 under an executable `p_memsz` stays a
+hole. The BSS-PLT entries themselves (`plt + 72 + 8·i`, one per
+`R_PPC_JMP_SLOT`) are reported as **import slots** by the ELF format
+(`decompiler/crates/kuna-analysis/src/loader/kuna_ppc32_imports.rs (bss_plt_slots)`),
+so each keeps the import's name for call naming and is dropped from the
+whole-binary body enumeration like a PE IAT slot, instead of being reported as
+an entry whose zero word fails to decode. Measured on `xl2tpd` (glibc 2.3.5,
+83 slots): 82 `entry address is not mapped in this input` records become none.
 
 (kuna, GH-1426) **Where declared segments overlap, the first in address order
 serves.** An image can declare an address more than once: two `PT_LOAD`s over
@@ -2213,19 +2228,45 @@ funcsym stream:
   TOC group of a multi-TOC image computes its slots from the first and
   normally names nothing. ELFv1 function descriptors resolve separately.
   Two ABIs need special handling: PowerPC (ELFv2 `.plt` is a NOBITS data table, not
-  decodable code; PPC32 uses its own secure-PLT stub shape), and **MIPS**, which
-  has no PLT and no jump-slot relocations at all — its resolver walks the
+  decodable code; PPC32 uses its own secure-PLT stub shape), and **MIPS**, whose
+  PIC code has no jump-slot relocations at all — its resolver walks the
   `.MIPS.stubs`/GOT layout from the dynamic table (`DT_MIPS_LOCAL_GOTNO`/
-  `DT_MIPS_GOTSYM`) and marks the external GOT slots constant, so with
+  `DT_MIPS_GOTSYM`, read as one view by
+  `decompiler/crates/kuna-analysis/src/loader/kuna_mipsgot.rs (Got)`) and marks
+  the external GOT slots constant, so with
   read-only propagation the `lw $t9, off($gp); jalr $t9` sequence folds to the
   named import (the bootstrap turns `readonlypropagate` on for MIPS only).
-  Only a slot that holds its import's stub address is marked. An import with no
-  lazy stub (its address is taken, or the reference is weak) has a slot holding
-  0, which the dynamic linker overwrites with the import's address at load
-  time; folding that 0 printed `(*NULL)(a0)` for the call and folded a weak
-  `if (hook) hook();` guard away, so such a slot stays variable and reads like
-  an x86-64 `-fno-plt` GOT call, `(*dat_<slot>)(a0)`. The slots of what the
-  image itself defines are covered under `dynrelocs` below.
+  Only a slot that holds its import's stub address is named and marked there.
+  Non-PIC MIPS code (`-mno-shared`, binutils 2.19 and later; every lld link)
+  calls its imports with `jal` through a real `.plt` of `R_MIPS_JUMP_SLOT`
+  slots, so the same section and segment scans decode its entries
+  (`decompiler/crates/kuna-analysis/src/loader/elf_plt.rs (decode_mips)`: `lui
+  t7,%hi; lw t9,%lo(t7); jr t9; addiu t8,t7,%lo`, named when the slot it reads
+  carries a relocation), and one executable commonly has both shapes. An
+  import with no lazy stub has a slot holding 0, which the dynamic linker
+  overwrites at load time, so folding the 0 printed `(*NULL)(a0)` for the
+  call and folded a weak `if (hook) hook();` guard away. When that import owns
+  a PLT entry of this image — a PIC object of a non-PIC link calling it
+  through `%call16` — the entry is the address the linker will bind, so
+  `decompiler/crates/kuna-analysis/src/loader/kuna_mipsgot.rs (plt_slot_fixups)`
+  writes the entry into the slot and reports it constant through `dynrelocs`,
+  and the call folds to the named entry. Otherwise (an address-taken or weak
+  import, an imported object) the slot is the MIPS twin of a `GLOB_DAT` import
+  slot: `decompiler/crates/kuna-analysis/src/loader/kuna_mipsgot.rs (import_slots)`
+  lists it, `elfgotimports` below names it and paints it `externref`, and the
+  call reads `(*hook)(a0)` with its guard intact. Every MIPS reader takes its
+  tags from `PT_DYNAMIC` (`.dynamic` when only the section exists), its
+  symbols from `.dynsym` or, without a section table, from `DT_SYMTAB` up to
+  `DT_MIPS_SYMTABNO`, and its slots from the section holding `DT_PLTGOT` or
+  the `PT_LOAD` behind it, so a sectionless MIPS executable (`e_shnum == 0`,
+  the `sstrip`ped shape of most MIPS firmware) gets the same names, constants
+  and import slots as a sectioned one; its lazy stubs are validated through
+  the executable `PT_LOAD` (`kuna_mipsstubs`), and the defined functions and
+  objects of its `DT_SYMTAB` are named as `.dynsym`'s are
+  (`decompiler/crates/kuna-analysis/src/loader/elf_dynseg.rs (dynamic_symbols)`,
+  the table's length from `DT_MIPS_SYMTABNO`, `DT_HASH` or the `DT_GNU_HASH`
+  chains). The slots of what the image itself defines are covered under
+  `dynrelocs` below.
   PPC32 linked images use
   `decompiler/crates/kuna-analysis/src/loader/kuna_ppc32_imports.rs (resolve)`:
   a zero-addend `R_PPC_JMP_SLOT` names its call target directly inside an
@@ -2422,9 +2463,10 @@ funcsym stream:
   guessed sub-range of an executable segment names stubs off by an entry.
   Each executable `PT_LOAD` window is handed whole to the same per-architecture
   decoders, and the decoded-GOT-target match above decides which instructions in
-  it were stubs — the relocation slots are the bound. PowerPC and MIPS are
-  excluded: neither resolves through a `.plt` code section at all, and both need a
-  section-derived anchor this path cannot supply.
+  it were stubs — the relocation slots are the bound. PowerPC is excluded: its
+  stubs are TOC-relative and inline in `.text`, a section-derived anchor this
+  path cannot supply. MIPS takes it like the others, its GOT window read off
+  `PT_DYNAMIC` beside the decoded `.plt` entries.
 - **Linked-image dynamic relocations** (kuna, `dynrelocs`, always on): the
   loader maps the `PT_LOAD` bytes the *linker* wrote, which is
   not the image a process runs. Every slot filled by a dynamic relocation —
@@ -2495,8 +2537,15 @@ funcsym stream:
   for a `GLOB_DAT` slot of a defined symbol. Undefined, common, absolute, TLS
   and `STT_GNU_IFUNC` symbols are skipped, as is a multi-GOT image's secondary
   GOT, which `R_MIPS_REL32` records relocate. Every slot is read from the
-  allocated section that holds `DT_PLTGOT`, so a count that claims more entries
-  than that section holds stops at its end.
+  allocated section that holds `DT_PLTGOT` — the `PT_LOAD` behind it when the
+  image has no section table — so a count that claims more entries than the
+  table holds stops at its end. A statically linked PIC program (`-mabicalls
+  -static`: static glibc, NetBSD) has no dynamic table and still calls and
+  addresses through its GOT, which the linker resolved and nothing rewrites,
+  so `decompiler/crates/kuna-analysis/src/loader/kuna_mipsgot.rs (static_got_range)`
+  reports the whole `.got` of an image with no `PT_DYNAMIC` and no `.dynamic`
+  constant; v-router's `cgi` (static glibc 2.41, 965 calls through
+  `(*dat_…)()`) names them.
 
   This is a different path from `relocobjects`/`relocrebase` above, which own the
   *pre-link* `ET_REL` object; a relocatable object's relocations are applied by
@@ -6913,7 +6962,12 @@ every other binary's pass list is byte-identical to before the pass existed):
   directories whose `*.sig` files are all taken. A startup signature (its module
   names are IDA scripts, not functions) and one whose header file-type mask
   excludes the binary's format are never loaded, so pointing the variable at all
-  of a `sig/` tree loads only the libraries that can apply.
+  of a `sig/` tree loads only the libraries that can apply. One whose header
+  processor id is not the program's (a MIPS library named for an ARM program)
+  is left out too, and says so: the pass notes it once on stderr and the
+  analysis commit appends it to the program's load notes
+  (`AnalysisOutput::notes`), since such a set names nothing and its trie would
+  otherwise be walked at every entry.
   At every discovered entry the byte trie is walked over the first `pattern_len`
   bytes; a module matches when the byte-swapped CRC-16/X.25 of the `crc_len` bytes
   after the prefix, its tail bytes and its expected instruction bits agree. An
@@ -7080,7 +7134,11 @@ every other binary's pass list is byte-identical to before the pass existed):
   The `.sig` is format version 10, uncompressed: the header (processor id, a
   file-type mask naming the executable format the objects link into, the library
   name) and a prefix tree over the 32 leading bytes whose leaves list their
-  modules by CRC. Functions with the same leading bytes, CRC length and CRC
+  modules by CRC. The header's target is read off the objects, or built from
+  an engine language id (`Target::for_language`, `MIPS:BE:32:default`) by a
+  writer that holds patterns and no object file: the processor and byte order
+  are the id's, the container is PE under a `windows` compiler spec and ELF
+  otherwise. Functions with the same leading bytes, CRC length and CRC
   collide, and are resolved in this order: an offset after the CRC region where
   all of them have a fixed byte and two differ splits the group by that tail
   byte, repeatedly; then an offset where all of them refer to a global name that
@@ -7348,7 +7406,8 @@ Ghidra-faithful names (`_INIT_<i>`/`_FINI_<i>`/`_DT_INIT`/`_DT_FINI`) through th
 oracle on C/C++ binaries, since unwind data survives stripping; (4) the
 `_start`→`main` libc-start idiom (x86-64 PC-relative `lea rdi`, the
 AArch64/ARM/RISC-V PIE form that loads `main` indirectly through an
-`R_*_RELATIVE`-relocated GOT slot, and — for the non-PIE ARM form, which carries
+`R_*_RELATIVE`-relocated GOT slot, the PPC32 `start_addresses` table below, and —
+for the non-PIE ARM form, which carries
 no such relocation — the standalone `armlibcmain` pass below) — (kuna) the disassembly-free stand-in for the
 call-target sweep the tier cannot do without a Listing; and (5) a minimal always-on
 set of three bare x86-64 gcc prologue byte patterns; and (6, kuna) the reset +
@@ -7426,6 +7485,42 @@ its candidates. Measured over 1,919 x86-64 ELF executables and shared objects,
 immediate scan, 119 were runnable on both builds and two gained `main` — both
 verified as real function prologues, and both correcting an earlier entry that had
 run on through it.
+
+(kuna, `elf-bss-plt`) **The PPC32 half of oracle 4 reads a table, not a
+register.** glibc's PPC32 `start.S` passes nothing in `r3`: `_start` sets `r8`
+to the address of `start_addresses` — `lis r8,hi` then `lwzu r13,lo(r8)`, which
+also loads `_SDA_BASE_` into `r13` — a `.rodata` table of four words
+`{_SDA_BASE_, main, __libc_csu_init, __libc_csu_fini}`, and branches to
+`__libc_start_main`, on a `-mbss-plt` link through a PLT entry that has no file
+bytes. The pair is matched within the first sixteen words of `_start`
+(`decompiler/crates/kuna-analysis/src/analyzers/entry/mod.rs (ppc32_main_target)`),
+the table's second word is `main`, and it is emitted only inside an executable
+section, as the other arms do. Through oracle 4 the address also reaches
+`elfmain`, so the stripped program's `main` is named and declared like an x86-64
+one; and because it is a committed entry it becomes a root of the recursive-descent
+walk (§1.6), which on `xl2tpd` (stripped, glibc 2.3.5) is what reaches the program
+body at all — `_start` ends in the branch into the unmapped PLT, and no `bl`
+leads from the crt into `main`.
+
+(kuna, `elf-bss-plt`) **PowerPC 32 admits its `<possiblefuncstart/>` patternpairs
+to `funcstart_patterns`**
+(`decompiler/crates/kuna-analysis/src/analyzers/entry/patterns/mod.rs (for_arch)`).
+The vendored PowerPC pattern files carry no unconditional `<funcstart/>`: every
+pair is a terminator prepattern — `blr`, an unconditional `b` — before a frame
+opener postpattern — `stwu r1,-N(r1)`, `mfspr rX,LR`, the `or r12,r1,r1; stw
+r12,0(r1)` frame-pointer form — marked `<possiblefuncstart/>`, which Ghidra
+confirms with its PseudoDisassembler before creating the function. On a
+fixed-width ISA matched on the 4-byte instruction grid that confirmation is
+already in the match: the postpattern IS a valid opener encoding, and the
+prepattern guarantees the word before it is not fall-through code, so there is
+nothing left for a disassembler to check, and the walk decodes every seed
+anyway. The admission is PowerPC 32 only (the openers are the 32-bit `stwu`;
+PowerPC 64 keeps the empty set) and the `after="defined"` bare patterns stay
+out, since they do ask a Listing question. Measured on `xl2tpd`: 143 pairs
+matched, 143 of Ghidra's 178 functions, no false start; with the walk from
+`main` and the matched prologues alone (`aif off`) the inventory grows from 33
+to 170 of the 178 `.text` functions, with no entry Ghidra lacks beyond the
+pre-existing `.got` `blrl` word and the weak `__gmon_start__` slot.
 
 (kuna) **With no section table, the plausible-code oracle is the program header.**
 "Restricted to executable sections" is a filter every oracle above passes through
@@ -7656,7 +7751,17 @@ faithful `FunctionStartAnalyzer` port over the vendored per-arch pattern XML
 postpattern (the prologue shape) matches at it *and* a prepattern (RET/JMP/NOP
 context) matches immediately before it, at instruction alignment. The
 `after="defined"`/`validcode` post-rules need a pseudo-disassembler and are a
-documented loss. It is the one **deferred** entry pass (§1.1): the sweep is far too
+documented loss. A pattern's `<setcontext name=".." value=".."/>` is the decode
+mode its start must be read in — the ARM Thumb pairs carry `TMode=1` — and
+Ghidra applies it at the match before it disassembles; the pass emits it as the
+point paint `arm_markers` emits for an odd `STT_FUNC`
+(`entry/mod.rs (pattern_mode_paints)`), and the Listing walk's `ContextPainter`
+reads the same paints and carries each along its start's flow (`armwalkmode`,
+§1.6). Without it, on a `-mthumb` uClibc executable whose only other Thumb
+evidence was one exported symbol, every Thumb prologue the pass found below that
+symbol decoded as A32 (`push.w {..,lr}` read as `swimi`) and decompiled to
+`halt_baddata()`: 11 of `in.telnetd`'s 118 functions, `main` among them. It is
+the one **deferred** entry pass (§1.1): the sweep is far too
 expensive to run at load and discard, so it runs at the commit point once its gate
 is known. Output-changing, hence default-off — but (kuna, DIV-20) the
 `decompile-all` driver turns it on for non-x86-64 binaries, where it is the
@@ -8035,8 +8140,9 @@ at `0x8404` — leaving `main` at `0x8cf8`, and the `ldr r0,[0x9024]` four
 instructions before its `printf` call, undecoded.
 
 The pass decodes the `_start` window as A32 and reads the value `r0` holds at the
-call, in the two shapes glibc's ARM `crt1.o` has shipped: the classic literal-pool
-form, `ldr r0,[pc,#imm]` whose pool word IS `main`'s address; and the GOT-indexed
+branch to the C runtime entry, in the two shapes glibc's ARM `crt1.o` has
+shipped: the classic literal-pool form, `ldr r0,[pc,#imm]` whose pool word IS
+`main`'s address — uClibc's `crt1.S` has the same shape; and the GOT-indexed
 form a modern `-no-pie` link supplies, `ldr r0,[pc,#imm]` followed by
 `ldr r0,[rN,r0]`, where the pool word is a `.got`-relative offset and the slot at
 `.got + off` holds `main` — written by the linker, with no dynamic relocation to
@@ -8044,18 +8150,26 @@ find it by. The GOT base is taken to be the `.got` section address, the same
 invariant oracle 4's PIE path already relies on rather than simulating the
 two-load-plus-add base computation.
 
-Both shapes are anchored on one landmark: the `bl` whose target is the PLT stub
-the import table names `__libc_start_main`. That is what makes the recovered word
-`main` rather than a plausible code address — the ARM procedure call standard
-puts the first argument in `r0`, so the last write to `r0` before that call is by
-definition what the C runtime is being handed. Without the landmark nothing is
-claimed, which is also the refusal that covers a static link and any entry point
-that is not a C runtime at all. The pass further refuses anything that is not a
-32-bit ARM ELF, a Thumb `_start` (glibc's ARM crt1 is A32), a `bl` with no
-`ldr r0,[pc,#imm]` before it in the window, a recovered address outside every
-executable section or equal to `_start` itself, and one that already carries a
-function symbol — whatever named it has the better name. The address is emitted
-through the same `entry_names` overlay (§1.6) as `main`.
+Both shapes are anchored on one landmark: the branch whose target is the PLT
+stub the import table names `__libc_start_main`, or `__uClibc_main` — glibc's
+crt1 calls it with `bl`, uClibc's tail-jumps to it with `b`. That is what makes
+the recovered word `main` rather than a plausible code address — the ARM
+procedure call standard puts the first argument in `r0`, so the last write to
+`r0` before that branch is by definition what the C runtime is being handed.
+The word is a code pointer, so its bit 0 is the AAELF mode bit: a `-mthumb`
+program stores `main | 1`, the entry is the even address, and a set bit is a
+`TMode=1` point paint there — the one `arm_markers` emits for an odd `STT_FUNC`
+and oracle 4's PIE path emits for its relocated GOT slot — which the Listing
+walk's `ContextPainter` reads from the object as well
+(`kuna_armlibcmain.rs (main_mode_paint)`), so `main` is walked and decompiled as
+Thumb. Without the landmark nothing is claimed, which is also the refusal that
+covers a static link and any entry point that is not a C runtime at all. The
+pass further refuses anything that is not a 32-bit ARM ELF, a Thumb `_start`
+(both libcs' ARM crt1 is A32), a branch with no `ldr r0,[pc,#imm]` before it in
+the window, a recovered address outside every executable section or equal to
+`_start` itself, and one that already carries a function symbol — whatever
+named it has the better name. The address is emitted through the same
+`entry_names` overlay (§1.6) as `main`.
 
 Measured on 143 images — the 129 object fixtures of the workspace suite plus every
 ARM binary in the RE corpus — it fires on exactly 2, both stripped non-PIE ARM
@@ -8442,19 +8556,29 @@ helper read as Thumb, and the walk decoded an A32 function placed there in
 Thumb even when an A32 `bl` called it: in GH-780's 136-byte image the A32
 helper at `0x2000080`, called after a `blx` to a Thumb helper at `0x2000040`,
 decompiled to `halt_missing()` with a Thumb decode starting at `0x2000082`.
+A point paint reaches as far as a `blx` write: on a `-mthumb` uClibc
+executable whose one exported function was Thumb, the A32 `_fini` after that
+symbol read as Thumb, and the Thumb `main` and prologue-pattern starts below
+it read as A32 together with the `bl` callees only `main` reaches, because the
+walk once declined any image with a `TMode` paint.
 Ghidra's disassembler instead carries the context along the flow it follows
 and applies a `globalset` to its target.
 
 With the option on, the walk carries a mode the way the instruction set does,
-starting from code whose mode the image states: an even `e_entry` and each even
-function symbol, which the ELF for the ARM architecture makes A32. An
+starting from each entry whose mode the image states: an even `e_entry`, each
+even function symbol and each even `DT_INIT`/`DT_FINI` or init/fini-array
+pointer, which the ELF for the ARM architecture makes A32, and each point paint
+the loader and the entry oracles emit for one function — an odd `STT_FUNC`
+(`arm_markers`), a Thumb `main` from the crt1 hand-off (`thumb_entry_paints`,
+`armlibcmain`), a prologue pattern's `<setcontext>` (`funcstart_patterns`) —
+in the mode it states (`listing/context.rs (ContextPainter::entry_modes)`). An
 instruction decoded in a carried mode passes it to its branch targets and its
 fall-through, and a direct call passes its target the mode it commits there
 (`blx imm` switches) or else its own (`bl`); the first call to reach a target
 decides. Each such instruction decodes through a context read override
 (`Translate::set_context_read_override`), so the database's partition is not
 touched while it decodes. A function entry nothing carries a mode to (a
-prologue-pattern, pointer, callback or gap seed) and everything reached from
+pointer, callback or gap seed) and everything reached from
 it read the database exactly as before, including what the walk's own `blx`
 writes put there, so a Thumb function reached only through a pointer table
 keeps the Thumb a `blx` below it wrote.
@@ -8485,11 +8609,12 @@ each painted run is then marked as set with the mode it already holds: a
 at the run's end instead of filling the code placed after it, and one written
 before the run stops at its start. Nothing else changes value.
 The option applies to a linked ARM ELF with an even `e_entry`, no mapping
-symbol, no odd (Thumb) function symbol, no Cortex-M vector table, no
-`armfuncmode` extent and build attributes that allow A32 code
+symbol, no Cortex-M vector table and build attributes that allow A32 code
 (`decompiler/crates/kuna-analysis/src/loader/kuna_armfloatabi.rs (thumb_only)`),
-and not under an explicit `--isa`. Where metadata paints a mode, the walk reads
-those paints as before. The parallel walk
+and not under an explicit `--isa`. Mapping symbols and a vector table paint
+the mode of every byte, and there the walk reads those paints as before; a
+function symbol's paint or an `armfuncmode` extent states one function's mode,
+and the walk carries the modes between them. The parallel walk
 declines every ARM image already (its decodes commit context), and the
 validated-frame walk of `armframes` keeps its own context lifecycle.
 
@@ -9427,6 +9552,22 @@ eight bytes, each onto a true start, and changes no count; GCC 14 stripped
 symbol address. Two prefixes are not recognised: a frame size whose low ten bits
 are zero, which GCC builds with a lone `sethi`, and SPARC64's `sethi; xor`, since
 the pass runs only where `%g1` is four bytes.
+
+(kuna, `elf-bss-plt`) A PowerPC frame-opener entry starts at its leading
+instructions
+(`decompiler/crates/kuna-analysis/src/analyzers/aif/kuna_ppcprologue.rs`, always on
+with `aif`, inert on every other target). gcc schedules a function's first
+instructions ahead of the opener — `rlwinm r5,r5,0,24,22; cmpwi cr7,r5,3; mfspr
+r0,LR; stwu r1,-0x10(r1)` — and the fingerprint test refuses the `rlwinm`
+candidate, so the cursor slides on and accepts the `mfspr`, two words into the
+function. An accepted `mfspr rX,LR` or `stwu r1,-N(r1)` candidate therefore owns
+the still-undefined, unclaimed plain fall-through words in front of it, at most
+four, when the run is bounded by something that is not fall-through code: the
+start of the executable range, an instruction that does not fall through, an
+undecodable word, or `nop` filler. A call, a branch, or decoded code falling into
+the run leaves the entry where the fingerprint put it. Only the entry and its
+body move, as for SPARC. Measured on `xl2tpd` (stripped glibc 2.3.5 PPC32): 33
+of the 35 gap accepts were such late starts.
 
 (kuna, GH-299) No gap entry starts on a literal-pool word: `aifpoolslide`
 (default-on; `decompiler/crates/kuna-analysis/src/analyzers/aif/kuna_aifpoolslide.rs`).
@@ -11224,6 +11365,46 @@ stop), and AArch64's byte and halfword tables scaled by four (`ldrb w11,
 [x9,x8]; add x10,x10,x11,lsl #2; br x10`), whose entries the fold does not
 compose, and a range check on another value than the selector with no mask to
 overrule it.
+
+(kuna) **MIPS gp-relative tables** (always on). `-mabicalls` code — every MIPS
+Linux object, and a `-static` glibc link the same — lowers a `switch` to
+`.gpword`s and reaches them through the GOT: `lw a0,%got(tab)(gp); addiu
+a0,a0,%lo(tab); addu v0,a0,idx*4; lw v0,0(v0); addu v0,v0,gp; jr v0`. Both
+halves of that chain stand on `$gp`, which nothing near the dispatch
+materialises: the function computes it once at its entry (`lui gp,%hi(_gp_disp);
+addiu gp,gp,%lo(_gp_disp); addu gp,gp,t9`) and reloads it from its frame after
+every call, so the slice ended at a reload, the fold knew neither slot nor base,
+and the walk died at the `jr`. glibc's `vfscanf` in a stripped static image came
+out of the aggressive instruction finder as 50 functions, 49 of them its own
+case bodies — the function-discovery walk had a table reader for Thumb, A32,
+AArch64 and i386 dispatches and none for MIPS, and the reference walk's
+generic read stopped three times over. Three facts of the image close it
+(`decompiler/crates/kuna-analysis/src/listing/kuna_gpswitch.rs`: `Gp` seeds
+the reference walk's read, `MipsTables` is the discovery walk's reader beside
+the AArch64 one, told each function's entry as the walk takes it up). `$gp` is a
+function-wide invariant of the o32/n32 ABI, computed from `$t9`, which the
+caller set to the callee's own entry: the walk folds the entry's first eight
+instructions with `t9 = entry` through the dispatch lattice, once per function,
+and seeds the value into the slice as known at the dispatch — never asked for,
+and restored over a write the fold cannot value, which is the reload. A function
+whose entry writes `$gp` with something else gets no seed; one whose entry
+leaves it alone (non-PIC code, where `_start` sets it once) is seeded with the
+linker's `_gp` from `ri_gp_value` of `.reginfo` or the `PT_MIPS_REGINFO`
+segment, what `MIPS_ElfExtension` reads as `_mips_gp_value`. The GOT slot reads
+because the loader proved it constant: the read-only image the fold dereferences
+(`kuna_poolref.rs (constant_slots)`) carries the resolved slots of the primary
+GOT and the whole `.got` of a static link next to the read-only sections, so a
+load through a constant address folds to the word there and `addu v0,v0,gp` is a
+delta table measured from `_gp`. The `jr` itself runs a `CALLOTHER` for the ISA
+mode bit and masks it off (`v0 & ~1`): a user operation writes its output and
+nothing else, so it no longer empties the fold, and an alignment mask on a case
+address is followed as the address. The range check reads exactly: `sltiu
+v0,sel,7; beqz v0` admits seven cases, not eight — whether `c` is a case is the
+comparison's own strictness when the condition reads nothing but the
+comparison, and the compare-against-the-last-case idiom (`ja` is `!CF && !ZF`,
+with `ZF` a flag the comparison did not set) is told apart by evaluating the
+other flags once clear and once set. On the static image the 50 functions are
+one; the fixture `gpswitch_mips32_be` pins the seven case edges.
 
 A complete call graph is not a better one for every consumer. Case bodies are
 where an interpreter recurses, so the new edges merge recursive functions into

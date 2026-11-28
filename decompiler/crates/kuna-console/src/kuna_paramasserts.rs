@@ -1,4 +1,5 @@
-//! Parameter assertions update the prototype and replay as input storage.
+//! Parameter assertions update the prototype and replay as input storage;
+//! a parameter is found by name or by its slot.
 
 use kuna_base::address::Address;
 use kuna_base::types::{int4, uint4};
@@ -68,6 +69,22 @@ pub(crate) fn apply(fd: &mut Funcdata, symbol: SymbolId, mut binding: Binding) {
     }
     fd.get_func_proto_mut()
         .set_param(binding.slot, &name, &binding.pieces);
+}
+
+/// The name of the parameter in `slot` of the function's local scope, for a
+/// directive that states a parameter by position.
+pub(crate) fn slot_name(fd: &Funcdata, slot: int4) -> Result<String, String> {
+    let scope = fd.get_scope_local().ok_or("Function has no local scope")?;
+    scope
+        .named_symbol_storage()
+        .into_iter()
+        .map(|(symbol, ..)| scope.database().symbol(symbol))
+        .find(|symbol| {
+            symbol.get_category() == symbol_category::FUNCTION_PARAMETER
+                && int4::from(symbol.get_category_index()) == slot
+        })
+        .map(|symbol| symbol.name.clone())
+        .ok_or_else(|| format!("No parameter in slot {slot}"))
 }
 
 fn touched(fd: &Funcdata) -> Vec<SymbolId> {

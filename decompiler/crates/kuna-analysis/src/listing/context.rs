@@ -18,11 +18,14 @@
 //!
 //! [`ContextPainter`] does **not** re-derive the decode mode: it *calls into the
 //! existing marker logic* — [`crate::loader::arm_markers::scan_arm_markers`]
-//! (ARM `$t`/`$a` mapping symbols + STT_FUNC LSB → `TMode`) and
+//! (ARM `$t`/`$a` mapping symbols + STT_FUNC LSB → `TMode`),
 //! [`crate::loader::mips_markers::scan_mips_isa_markers`] (STT_FUNC LSB /
-//! `STO_MIPS_MIPS16` `st_other` → `ISA_MODE`) — and reuses their
-//! [`crate::pass::ContextPaint`] facts verbatim. The same computation the
-//! decompiler's analysis tier trusts is the one the walker paints.
+//! `STO_MIPS_MIPS16` `st_other` → `ISA_MODE`), and the ARM entry oracles that
+//! state one function's mode from a code pointer's bit 0 or a prologue
+//! pattern's `<setcontext>` (`thumb_entry_paints`, `armlibcmain`,
+//! `funcstart_patterns`) — and reuses their [`crate::pass::ContextPaint`] facts
+//! verbatim. The same computation the decompiler's analysis tier trusts is the
+//! one the walker paints.
 //!
 //! # Mechanism (mirrors the commit boundary exactly)
 //!
@@ -54,8 +57,10 @@ use kuna_base::space::AddrSpace;
 use kuna_decomp::architecture::Architecture;
 
 use crate::pass::ContextPaint;
-use crate::loader::arm_markers::scan_arm_markers;
+use crate::loader::arm_markers::{has_mapping_symbols, scan_arm_markers};
 use crate::loader::mips_markers::scan_mips_isa_markers;
+
+const TMODE: &str = "TMode";
 
 /// Resolves and applies the per-address decode-mode context (ARM `TMode`, MIPS
 /// `ISA_MODE`) the recursive-descent walker needs before it decodes (design §4.2).
@@ -71,6 +76,14 @@ pub(super) struct ContextPainter {
     /// (kuna `armfuncmode`) The sorted `[start, end)` extents the pass paints
     /// A32 from function-symbol evidence; empty when it paints nothing.
     a32_extents: Vec<(u64, u64)>,
+    /// Whether a `TMode` paint describes the image rather than one function:
+    /// mapping symbols or a Cortex-M vector table. The per-function paints (an
+    /// odd `STT_FUNC`, a Thumb `main`, a prologue pattern's `<setcontext>`)
+    /// leave the code between them to the walk's carried modes.
+    image_mode: bool,
+    /// Whether the image's own metadata (symbols, a vector table) paints any
+    /// `TMode`, before the entry oracles' paints.
+    metadata_mode: bool,
 }
 
 impl ContextPainter {
@@ -100,14 +113,30 @@ impl ContextPainter {
         // Thumb `BL` does not `globalset` the callee mode, so the region paint is
         // what lets `main` and the rest of the call tree decode as Thumb). Empty on
         // any non-Cortex-M ARM object and every non-ARM arch.
-        paints.extend(crate::analyzers::entry::cortexm_thumb_paints(file, false));
-        if arch.input_arm_isa_override {
-            paints.retain(|paint| paint.var != "TMode");
+        let cortexm = crate::analyzers::entry::cortexm_thumb_paints(file, false);
+        let image_mode = !cortexm.is_empty() || has_mapping_symbols(file);
+        paints.extend(cortexm);
+        let metadata_mode = paints.iter().any(|paint| paint.var == TMODE);
+        // The mode an entry oracle states for one function, the paint its pass
+        // commits: a Thumb `main` from the crt1 hand-off (`EntryDiscoveryPass`,
+        // `armlibcmain`) and each prologue-pattern start's `<setcontext>`, under
+        // the gate that seeds the walk with those starts (`passes.rs`).
+        if arch.analysis_entry_disc {
+            paints.extend(crate::analyzers::entry::thumb_entry_paints(file));
+        }
+        paints.extend(crate::analyzers::entry::kuna_armlibcmain::main_mode_paint(file));
+        if arch.analysis_listing && arch.analysis_funcstart_patterns {
+            let hits = crate::analyzers::entry::full_pattern_hits(file);
+            paints.extend(crate::analyzers::entry::pattern_mode_paints(&hits));
+        }
+        let isa = arch.input_arm_isa_override;
+        if isa {
+            paints.retain(|paint| paint.var != TMODE);
         }
         // MIPS STT_FUNC-LSB / `STO_MIPS_MIPS16` `st_other` → `ISA_MODE` (MIPS16e /
         // microMIPS). The scan is MIPS-gated; empty on a non-MIPS object.
         paints.extend(scan_mips_isa_markers(file).context_paints);
-        ContextPainter { paints, a32_extents }
+        ContextPainter { paints, a32_extents, image_mode: image_mode && !isa, metadata_mode: metadata_mode && !isa }
     }
 
     /// A painter with nothing to paint, for a caller that has no `object::File`
@@ -116,7 +145,7 @@ impl ContextPainter {
     /// carries no `$t` markers and no vector table, and `--isa arm|thumb` has
     /// already painted whatever whole-image mode the caller asserted.
     pub(super) fn empty() -> Self {
-        ContextPainter { paints: Vec::new(), a32_extents: Vec::new() }
+        ContextPainter { paints: Vec::new(), a32_extents: Vec::new(), image_mode: false, metadata_mode: false }
     }
 
     /// `true` iff there is nothing to paint (x86-64 / any language with no
@@ -125,9 +154,26 @@ impl ContextPainter {
         self.paints.is_empty()
     }
 
-    /// Whether any collected paint sets the context variable `var`.
-    pub(super) fn paints(&self, var: &str) -> bool {
-        self.paints.iter().any(|paint| paint.var == var)
+    /// Whether the image's metadata (a mapping symbol, a function symbol, a
+    /// vector table, an `armfuncmode` extent) paints any `TMode`.
+    pub(super) fn paints_metadata_mode(&self) -> bool {
+        self.metadata_mode
+    }
+
+    /// Whether a `TMode` paint states the mode of the image as a whole (mapping
+    /// symbols, a Cortex-M vector table), leaving the walk nothing to carry.
+    pub(super) fn paints_image_mode(&self) -> bool {
+        self.image_mode
+    }
+
+    /// The `TMode` each point paint states for the function entry it starts at:
+    /// the odd `STT_FUNC`s, a Thumb `main`, the prologue-pattern starts. The
+    /// walk carries each along that function's flow (`armwalkmode`).
+    pub(super) fn entry_modes(&self) -> impl Iterator<Item = (u64, u32)> + '_ {
+        self.paints
+            .iter()
+            .filter(|paint| paint.var == TMODE && paint.end.is_none())
+            .map(|paint| (paint.addr, paint.value))
     }
 
     /// Paint every collected decode-mode context value into the engine's

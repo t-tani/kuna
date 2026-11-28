@@ -77,22 +77,26 @@ pub(crate) fn resolve_plt_imports(file: &object::File, bytes: &[u8]) -> Vec<PltS
 
 /// The section-driven resolution: `.dynsym`/`SHT_RELA` for the names, `.plt*`
 /// for the stubs.  Unchanged behavior for any image whose section table is
-/// intact — which is every image that ever reached this code before.
-fn resolve_from_sections(file: &object::File) -> Vec<PltSym> {
+/// intact — which is every image that ever reached this code before.  An image
+/// without one answers nothing here and takes [`resolve_from_dynamic_segment`];
+/// a caller with the object but no image bytes (the Listing walk's
+/// `ContextPainter`) reads this alone.
+pub(crate) fn resolve_from_sections(file: &object::File) -> Vec<PltSym> {
     let arch = file.architecture();
+    if file.sections().next().is_none() {
+        return Vec::new();
+    }
     if arch == Architecture::PowerPc {
         return super::kuna_ppc32_imports::resolve(file);
     }
 
-    // MIPS has no regular `.plt` code section and emits NO `R_MIPS_JUMP_SLOT`
-    // relocations for its lazy imports: the stub→name correspondence is carried by
-    // the dynamic table's GOT layout (`DT_MIPS_LOCAL_GOTNO`/`DT_MIPS_GOTSYM`), not
-    // by relocations.  It therefore runs its own resolver (`resolve_mips_imports`)
-    // *before* the relocation-driven path below, which would otherwise early-return
-    // on the empty `build_got_name_map`.  See [`resolve_mips_imports`].
-    if super::kuna_mipsabi::is_mips(arch) {
-        return resolve_mips_imports(file);
-    }
+    // MIPS PIC code calls its imports through the GOT, whose stub→name
+    // correspondence is carried by the dynamic table's layout
+    // (`DT_MIPS_LOCAL_GOTNO`/`DT_MIPS_GOTSYM`), not by relocations; non-PIC code
+    // has a `.plt` of `R_MIPS_JUMP_SLOT` slots like everyone else, which the
+    // relocation-driven scan below decodes.  See [`resolve_mips_imports`].
+    let mut out: Vec<PltSym> =
+        if super::kuna_mipsabi::is_mips(arch) { resolve_mips_imports(file) } else { Vec::new() };
 
     let got_to_name = build_got_name_map(file);
     // (kuna ifuncfpret) A statically-linked binary can have NO symbol-named PLT
@@ -100,10 +104,9 @@ fn resolve_from_sections(file: &object::File) -> Vec<PltSym> {
     // early-out must also account for the ifunc pass below.
     let ifunc_enabled = kuna_decomp::kuna_ifuncfpret::ifuncfpret_enabled();
     if got_to_name.is_empty() && !(ifunc_enabled && !build_got_ifunc_map(file).is_empty()) {
-        return Vec::new();
+        return out;
     }
 
-    let mut out: Vec<PltSym> = Vec::new();
     // GOT slots already named, so an import that appears in both `.plt.sec` (the
     // CET call target) and `.plt` (the lazy-resolution stub) is named once, at
     // the higher-priority section.
@@ -203,20 +206,22 @@ fn resolve_from_sections(file: &object::File) -> Vec<PltSym> {
 /// decide which instructions in the window were stubs — the same correlation the
 /// section path relies on, over a wider window.
 ///
-/// PowerPC and MIPS are excluded: neither resolves through a `.plt` code section
-/// at all (PowerPC's stubs are TOC-relative and inline in `.text`, MIPS carries
-/// the correspondence in its GOT layout), so both need a section-derived anchor
-/// this path cannot supply.
+/// PowerPC is excluded: its stubs are TOC-relative and inline in `.text`, so
+/// they need a section-derived anchor this path cannot supply.  MIPS reads its
+/// GOT window off `PT_DYNAMIC` ([`resolve_mips_imports`]) and its non-PIC
+/// `.plt` entries out of the executable windows like every other architecture.
 fn resolve_from_dynamic_segment(file: &object::File, bytes: &[u8]) -> Vec<PltSym> {
     let arch = file.architecture();
-    if super::kuna_mipsabi::is_mips(arch) || matches!(arch, Architecture::PowerPc | Architecture::PowerPc64) {
+    if matches!(arch, Architecture::PowerPc | Architecture::PowerPc64) {
         return Vec::new();
     }
+    let mut out: Vec<PltSym> =
+        if super::kuna_mipsabi::is_mips(arch) { resolve_mips_imports(file) } else { Vec::new() };
     let Some(imports) = super::elf_dynseg::dynamic_imports(bytes) else {
-        return Vec::new();
+        return out;
     };
     if imports.got_to_name.is_empty() {
-        return Vec::new();
+        return out;
     }
 
     // `DT_PLTGOT` *is* `_GLOBAL_OFFSET_TABLE_`, so it is the same anchor
@@ -227,7 +232,6 @@ fn resolve_from_dynamic_segment(file: &object::File, bytes: &[u8]) -> Vec<PltSym
         None
     };
 
-    let mut out: Vec<PltSym> = Vec::new();
     let mut named_got: HashSet<u64> = HashSet::new();
     for (vma, data) in super::elf_dynseg::exec_segments(bytes) {
         decode_plt_section(
@@ -400,13 +404,12 @@ fn decode_plt_section(
         Architecture::Sparc | Architecture::Sparc32Plus | Architecture::Sparc64 => {
             decode_sparc(vma, data, if file.is_64() { 32 } else { 12 }, map, out, named_got)
         }
+        Architecture::Mips | Architecture::Mips64 | Architecture::Mips64_N32 => {
+            decode_mips(vma, data, file.is_little_endian(), map, out, named_got)
+        }
         // PowerPC's stubs are not in a `.plt*` *code* section (`.plt` is a NOBITS
         // data table; the call stubs live in `.text`), so they are resolved out of
         // band in [`resolve_plt_imports`] via [`decode_ppc_text`], not here.
-        //
-        // MIPS has no `.plt` code section either (`.MIPS.stubs` + `$gp`-relative
-        // GOT); it is resolved out of band by [`resolve_mips_imports`] before this
-        // point (the GOT layout carries the names).  See docs/missing-analyses.md.
         _ => {}
     }
 }
@@ -851,7 +854,7 @@ fn decode_sparc(
 }
 
 // ---------------------------------------------------------------------------
-// MIPS (.MIPS.stubs / GOT layout)
+// MIPS (.MIPS.stubs / GOT layout, and the non-PIC `.plt`)
 // ---------------------------------------------------------------------------
 
 /// Resolve MIPS import names from the dynamic-symbol GOT layout — the kuna analog
@@ -860,51 +863,71 @@ fn decode_sparc(
 ///
 /// ## Why MIPS is different
 ///
-/// Unlike x86/ARM/RISC-V, the GNU MIPS o32 toolchain emits **no `.plt` code
-/// section and no `R_MIPS_JUMP_SLOT` relocations** for its lazy imports.  Instead
-/// the dynamic linker resolves a fixed slice of the GOT in *symbol-table order*:
-/// the doc anchor is the "MIPS Multi-GOT" layout (the cr0.org
-/// `mips.elf.external.resolution.txt` paper that Ghidra cites).  The
-/// correspondence is purely positional:
-///
-/// * `DT_MIPS_LOCAL_GOTNO` (0x7000000a) — the count of *local* GOT entries that
-///   precede the first global (external-symbol) GOT entry.
-/// * `DT_MIPS_GOTSYM` (0x70000013) — the **first** dynamic-symbol index that has a
-///   GOT entry.  Dynamic symbols `[GOTSYM .. dynsym_count)` map 1:1, in order, to
-///   GOT entries starting at index `LOCAL_GOTNO`:
+/// The GNU MIPS o32 toolchain's PIC code calls an import through its GOT slot,
+/// `lw $t9, off($gp); jalr $t9`, and the dynamic linker resolves a fixed slice
+/// of the GOT in *symbol-table order* with no relocation records: the doc
+/// anchor is the "MIPS Multi-GOT" layout (the cr0.org
+/// `mips.elf.external.resolution.txt` paper that Ghidra cites). The
+/// correspondence is purely positional (`DT_MIPS_LOCAL_GOTNO`, `DT_MIPS_GOTSYM`,
+/// `DT_PLTGOT`; see [`super::kuna_mipsgot::Got`]):
 ///
 ///   ```text
 ///     got_index(i) = LOCAL_GOTNO + (i - GOTSYM)        for i >= GOTSYM
 ///   ```
 ///
-/// * `DT_PLTGOT` (3) — the GOT base address (`gotBaseOffset`).
+/// For an **undefined FUNC** dynamic symbol (an import) with a lazy-binding
+/// stub, the GOT slot is initialized to that stub's address in `.MIPS.stubs`
+/// (also the symbol's `st_value`).  With kuna's `$gp` recovery the engine
+/// constant-folds the GOT load to the slot's contents, so naming the **stub
+/// address** as a `FunctionSymbol` makes the call render `puts(...)` — exactly
+/// mirroring `createExternalFunctionLinkage(symName, refAddr, gotEntryAddr)`
+/// where `refAddr` is the GOT-slot contents.  A slot holding 0 names no stub
+/// here: `kuna_mipsgot` writes it when the import's address is a `.plt` entry
+/// of this image, and lists it as an import slot otherwise.
 ///
-/// For an **undefined FUNC** dynamic symbol (an import), the GOT slot is
-/// initialized to the address of that import's lazy-binding stub in `.MIPS.stubs`
-/// (and that same stub address is the symbol's `st_value`).  At a MIPS call site
-/// the compiler emits `lw $t9, off($gp); jalr $t9` — an indirect call through the
-/// GOT slot.  With kuna's `$gp` recovery (Increment 17) the engine constant-folds
-/// the GOT load to that slot's contents (the stub address), so naming the **stub
-/// address** as a `FunctionSymbol` makes the call render `puts(...)` instead of
-/// `sub_<addr>` — exactly mirroring `createExternalFunctionLinkage(symName,
-/// refAddr, gotEntryAddr)` where `refAddr` is the GOT-slot contents (the stub).
-///
-/// Both naming targets are emitted: the **stub address** (`refAddr`, the indirect
-/// call target the decompiler sees) and, defensively, the **GOT slot address**
-/// itself (in case a future pass names the slot directly).  Everything degrades
-/// gracefully: a missing `DT_MIPS_*` tag, a missing GOT, or a 0 slot yields fewer
-/// (or zero) entries and leaves behavior unchanged — this never panics or errors.
+/// Non-PIC code (`-mno-shared`, binutils >= 2.19; every lld link) calls its
+/// imports with `jal` through a real `.plt` of `R_MIPS_JUMP_SLOT`-relocated
+/// `.got.plt` slots, which the generic section and segment scans decode with
+/// [`decode_mips`]; both shapes occur in one executable.
 fn resolve_mips_imports(file: &object::File) -> Vec<PltSym> {
-    let mut out: Vec<PltSym> = Vec::new();
-    for ext in mips_external_got_entries(file) {
-        // The GOT slot's static contents = the `.MIPS.stubs` stub address (the
-        // import's `refAddr`); this is the indirect call target the decompiler
-        // resolves after $gp recovery.  Skip a 0 slot (unresolvable).
-        if ext.stub_addr != 0 {
-            out.push(PltSym { addr: ext.stub_addr, name: ext.name, slot: None });
+    let Some(got) = super::kuna_mipsgot::Got::read(file) else { return Vec::new() };
+    got.globals()
+        .filter(|entry| entry.symbol.is_undefined() && entry.symbol.kind() == STT_FUNC && entry.content != 0)
+        .map(|entry| PltSym { addr: entry.content, name: entry.symbol.name.clone(), slot: None })
+        .collect()
+}
+
+/// `STT_FUNC`.
+const STT_FUNC: u8 = 2;
+
+/// Decode the MIPS `.plt` entries of a non-PIC executable: `lui t7,%hi(slot);
+/// lw t9,%lo(slot)(t7); jr t9; addiu t8,t7,%lo(slot)` (`ld`/`daddiu` and a
+/// sign-extended 32-bit slot on n64; `jalr $0,t9` on r6), 16 bytes at a
+/// 4-aligned offset, named when the slot it reads carries a relocation. The
+/// 32-byte PLT header never matches.
+fn decode_mips(
+    vma: u64,
+    data: &[u8],
+    le: bool,
+    map: &HashMap<u64, Vec<u8>>,
+    out: &mut Vec<PltSym>,
+    named_got: &mut HashSet<u64>,
+) {
+    let word = |b: &[u8]| if le { u32::from_le_bytes(b.try_into().unwrap()) } else { u32::from_be_bytes(b.try_into().unwrap()) };
+    for (i, entry) in data.windows(16).step_by(4).enumerate() {
+        let (w0, w1, w2, w3) = (word(&entry[..4]), word(&entry[4..8]), word(&entry[8..12]), word(&entry[12..]));
+        if w0 >> 16 != 0x3c0f
+            || !matches!(w1 >> 16, 0x8df9 | 0xddf9)
+            || !matches!(w2, 0x0320_0008 | 0x0320_0009 | 0x0320_0408)
+            || !matches!(w3 >> 16, 0x25f8 | 0x65f8)
+            || w1 & 0xffff != w3 & 0xffff
+        {
+            continue;
         }
+        let slot = ((w0 & 0xffff) << 16).wrapping_add((w1 & 0xffff) as i16 as i32 as u32) as i32 as i64 as u64;
+        let slot = if w1 >> 16 == 0xddf9 { slot } else { slot & 0xffff_ffff };
+        record(vma.wrapping_add(4 * i as u64), slot, map, out, named_got);
     }
-    out
 }
 
 /// The libraries glibc itself provides, whose `GLIBC_*` versions name glibc's
@@ -962,168 +985,14 @@ where
 /// load to the stub address (the analog of `setConstant` on the GOT pointer
 /// entries in Ghidra's `MIPS_ElfExtension.fixupGot`).  Empty off-MIPS or when the
 /// `DT_MIPS_*` tags are absent.  One slot per undefined function import that has
-/// a lazy stub. A slot holding 0 belongs to an import with no stub (its address
-/// is taken, or it is a weak reference); the dynamic linker writes the import's
-/// address there at load time, so the 0 is not its value and the slot stays
-/// variable.
+/// a lazy stub; a slot holding 0 is `kuna_mipsgot`'s (`plt_slot_fixups`,
+/// `import_slots`).
 pub(crate) fn mips_got_const_ranges(file: &object::File) -> Vec<(u64, u64)> {
-    if !super::kuna_mipsabi::is_mips(file.architecture()) {
-        return Vec::new();
-    }
-    let ptr = if file.is_64() { 8u64 } else { 4u64 };
-    mips_external_got_entries(file)
-        .into_iter()
-        .filter(|e| e.stub_addr != 0)
-        .map(|e| (e.slot_addr, e.slot_addr.wrapping_add(ptr - 1)))
+    let Some(got) = super::kuna_mipsgot::Got::read(file) else { return Vec::new() };
+    got.globals()
+        .filter(|entry| entry.symbol.is_undefined() && entry.symbol.kind() == STT_FUNC && entry.content != 0)
+        .map(|entry| (entry.slot, entry.slot.wrapping_add(got.ptr() - 1)))
         .collect()
-}
-
-/// One external-symbol GOT entry on MIPS: the dynsym name, the GOT slot address,
-/// and the slot's static contents (the `.MIPS.stubs` stub address it points at).
-struct MipsExtGot {
-    symbol_index: u64,
-    name: Vec<u8>,
-    slot_addr: u64,
-    stub_addr: u64,
-}
-
-/// Walk the MIPS external-symbol GOT window — dynsym indices `[GOTSYM, count)`
-/// map 1:1, in order, to GOT entries starting at index `LOCAL_GOTNO`
-/// (`got_index(i) = LOCAL_GOTNO + (i - GOTSYM)`).  Yields one [`MipsExtGot`] per
-/// **undefined FUNC** import (Ghidra's `isFunction() && sectionHeaderIndex == 0`).
-/// Empty when the `DT_MIPS_LOCAL_GOTNO`/`DT_MIPS_GOTSYM`/`DT_PLTGOT` tags are
-/// absent.  Shared by [`resolve_mips_imports`] (naming) and
-/// [`mips_got_const_ranges`] (constant-folding); never panics or errors.
-fn mips_external_got_entries(file: &object::File) -> Vec<MipsExtGot> {
-    let mut out: Vec<MipsExtGot> = Vec::new();
-
-    // The dynamic table tags we need, read straight from the `.dynamic` bytes.
-    let Some((local_gotno, gotsym, got_base)) = read_mips_dynamic_tags(file) else {
-        return out;
-    };
-
-    // The dynamic symbols, by index (the positional GOT correspondence is by
-    // `.dynsym` index).
-    let mut dynsyms: Vec<(usize, object::read::Symbol)> = Vec::new();
-    for s in file.dynamic_symbols() {
-        dynsyms.push((s.index().0, s));
-    }
-    if dynsyms.is_empty() {
-        return out;
-    }
-    let dynsym_count = dynsyms.iter().map(|(i, _)| *i).max().unwrap_or(0) + 1;
-
-    let ptr = if file.is_64() { 8usize } else { 4usize };
-    let le = file.is_little_endian();
-
-    for &(idx, ref sym) in &dynsyms {
-        if idx < gotsym as usize || idx >= dynsym_count {
-            continue;
-        }
-        // Only undefined FUNC imports name a stub.
-        if sym.kind() != object::SymbolKind::Text || !sym.is_undefined() {
-            continue;
-        }
-        let name = match sym.name_bytes() {
-            Ok(n) if !n.is_empty() => strip_version(n),
-            _ => continue,
-        };
-        let Some(slot_addr) = local_gotno.checked_add(idx as u64 - gotsym)
-            .and_then(|index| index.checked_mul(ptr as u64))
-            .and_then(|offset| got_base.checked_add(offset)) else { continue };
-        let stub_addr = read_word_at_vma(file, slot_addr, ptr, le).unwrap_or(0);
-        out.push(MipsExtGot { name, slot_addr, stub_addr, symbol_index: idx as u64 });
-    }
-
-    out
-}
-
-/// Read `(DT_MIPS_LOCAL_GOTNO, DT_MIPS_GOTSYM, DT_PLTGOT)` from the `.dynamic`
-/// section, or `None` if any is absent.  Tags/vals are `Elf{32,64}_Dyn` pairs.
-fn read_mips_dynamic_tags(file: &object::File) -> Option<(u64, u64, u64)> {
-    const DT_NULL: u64 = 0;
-    const DT_PLTGOT: u64 = 3;
-    const DT_MIPS_LOCAL_GOTNO: u64 = 0x7000_000a;
-    const DT_MIPS_GOTSYM: u64 = 0x7000_0013;
-
-    let data = file.section_by_name(".dynamic")?.data().ok()?;
-    let is64 = file.is_64();
-    let le = file.is_little_endian();
-    let entsz = if is64 { 16usize } else { 8usize };
-
-    let mut local_gotno: Option<u64> = None;
-    let mut gotsym: Option<u64> = None;
-    let mut pltgot: Option<u64> = None;
-
-    let mut off = 0usize;
-    while off + entsz <= data.len() {
-        let (tag, val) = if is64 {
-            (read_u64_le(&data[off..], le), read_u64_le(&data[off + 8..], le))
-        } else {
-            (read_u32_le(&data[off..], le) as u64, read_u32_le(&data[off + 4..], le) as u64)
-        };
-        off += entsz;
-        if tag == DT_NULL {
-            break;
-        }
-        match tag {
-            DT_PLTGOT => pltgot = Some(val),
-            DT_MIPS_LOCAL_GOTNO => local_gotno = Some(val),
-            DT_MIPS_GOTSYM => gotsym = Some(val),
-            _ => {}
-        }
-    }
-    Some((local_gotno?, gotsym?, pltgot?))
-}
-
-/// Read a `ptr`-byte little/big-endian word from the section that contains `vma`
-/// (the static-image base-0 assumption: the GOT vma is the file vma).  `None` if
-/// no section covers it.
-fn read_word_at_vma(file: &object::File, vma: u64, ptr: usize, le: bool) -> Option<u64> {
-    for sec in file.sections() {
-        let addr = sec.address();
-        let size = sec.size();
-        if size == 0 || vma < addr || vma >= addr.wrapping_add(size) {
-            continue;
-        }
-        let data = sec.data().ok()?;
-        let o = (vma - addr) as usize;
-        if o + ptr > data.len() {
-            return None;
-        }
-        return Some(if ptr == 8 {
-            read_u64_le(&data[o..], le)
-        } else {
-            read_u32_le(&data[o..], le) as u64
-        });
-    }
-    None
-}
-
-/// Read a 4-byte word honoring endianness (`le`); 0 on a short slice.
-fn read_u32_le(b: &[u8], le: bool) -> u32 {
-    if b.len() < 4 {
-        return 0;
-    }
-    let a = [b[0], b[1], b[2], b[3]];
-    if le {
-        u32::from_le_bytes(a)
-    } else {
-        u32::from_be_bytes(a)
-    }
-}
-
-/// Read an 8-byte word honoring endianness (`le`); 0 on a short slice.
-fn read_u64_le(b: &[u8], le: bool) -> u64 {
-    if b.len() < 8 {
-        return 0;
-    }
-    let a = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
-    if le {
-        u64::from_le_bytes(a)
-    } else {
-        u64::from_be_bytes(a)
-    }
 }
 
 #[cfg(test)]
@@ -1524,7 +1393,13 @@ mod tests {
     }
 }
 
-/// Dynamic-symbol identities for validating lazy-binding stub instructions.
+/// Dynamic-symbol identities for validating lazy-binding stub instructions:
+/// `(stub address, symbol index)` per undefined function whose slot points at
+/// one.
 pub(super) fn mips_stub_identities(file: &object::File<'_>) -> Vec<(u64, u64)> {
-    mips_external_got_entries(file).into_iter().map(|entry| (entry.stub_addr, entry.symbol_index)).collect()
+    let Some(got) = super::kuna_mipsgot::Got::read(file) else { return Vec::new() };
+    got.globals()
+        .filter(|entry| entry.symbol.is_undefined() && entry.symbol.kind() == STT_FUNC && entry.content != 0)
+        .map(|entry| (entry.content, entry.symbol.index))
+        .collect()
 }

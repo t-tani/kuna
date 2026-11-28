@@ -59,3 +59,53 @@ fn a_local_count_past_the_got_section_stops_at_its_end() {
     assert!(!ranges.is_empty());
     assert!(ranges.iter().all(|&(lo, hi)| got_lo <= lo && hi <= got_hi), "{ranges:x?}");
 }
+
+/// An image without a section table reads the same layout off `PT_DYNAMIC`,
+/// `DT_SYMTAB` and the `PT_LOAD` map: foo's local entry holding its PLT entry
+/// and the module pointer excluded, as with the sections.
+#[test]
+fn a_sectionless_image_reports_the_same_slots() {
+    assert_eq!(ranges("mipsplt_gnu_be"), vec![(0x4105d8, 0x4105df)]);
+    assert_eq!(ranges("mipsplt_gnu_be_sectionless"), ranges("mipsplt_gnu_be"));
+}
+
+/// The 0 slots of `foo` and `bar`, imports with a PLT entry, are written with
+/// the entry and reported constant; `baz` and `qux` (no entry) and `gvar` are
+/// not. The GNU link gives both a local entry instead, so it has none.
+#[test]
+fn zero_slots_of_plt_imports_are_written_with_their_entry() {
+    let fixups = |name: &str| {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).expect("fixture");
+        let file = object::File::parse(&*bytes).expect("parses");
+        let out = plt_slot_fixups(&file, &bytes);
+        (out.writes, out.const_ranges)
+    };
+    let (writes, consts) = fixups("mipsplt_lld_be");
+    assert_eq!(
+        writes,
+        vec![
+            DynRelocWrite { vma: 0x304f8, value: 0x204a0, width: 4 },
+            DynRelocWrite { vma: 0x304fc, value: 0x204b0, width: 4 },
+        ]
+    );
+    assert_eq!(consts, vec![(0x304f8, 0x304fb), (0x304fc, 0x304ff)]);
+    assert!(fixups("mipsplt_gnu_be").0.is_empty());
+    assert!(fixups("mipsgot_nostub_el.so").0.is_empty());
+}
+
+/// A static link's `.got` is constant end to end; a dynamic image's is not
+/// reported here, nor an object's.
+#[test]
+fn the_got_of_a_static_link_is_constant() {
+    let range = |name: &str| {
+        let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+        let bytes = std::fs::read(&path).expect("fixture");
+        static_got_range(&object::File::parse(&*bytes).expect("parses"))
+    };
+    assert_eq!(range("mipsgot_static_be"), Some((0x4101c0, 0x4101d3)));
+    assert_eq!(range("mipsplt_gnu_be"), None);
+    assert_eq!(range("mipsgot_gcc_be.so"), None);
+    assert_eq!(range("bejoin_mips32_be.o"), None);
+    assert_eq!(range("lazyfuncs_tail_mips32_be"), None);
+}

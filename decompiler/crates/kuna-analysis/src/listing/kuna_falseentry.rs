@@ -275,7 +275,7 @@ pub(crate) fn scan(
     pools: &[(u64, u64)],
     no_return: &BTreeSet<u64>,
 ) -> Verdict {
-    let _probe = crate::aif::arm_gap_probe_scope(translate);
+    let _probe = crate::aif::gap_probe_scope(translate);
     let wide = code_space.get_addr_size() > 4;
     let sites = code_pointers(file, listing);
     let pointed = pointer_roots(listing, &sites, pools, candidates);

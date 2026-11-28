@@ -611,8 +611,8 @@ One directive per `--assert`, keyed by intent rather than by phase:
 | `prototype <func> <C declaration>` | the signature of `<func>` — a name or an entry address (parameter names and calling convention included) |
 | `param [<func>::]<i> <storage> <C typedecl>` | the storage and type of one input |
 | `return [<func>::]<storage> <C typedecl>` | the storage and type of the return value |
-| `name [<func>::]<symbol> <newname>` | rename a local |
-| `type [<func>::]<symbol> <C type>` | retype a local |
+| `name [<func>::]<symbol\|slot> <newname>` | rename a local or a parameter (a decimal `<slot>` is the parameter at that 0-based position) |
+| `type [<func>::]<symbol\|slot> <C type>` | retype a local or a parameter (by name or by `<slot>`) |
 | `format [<func>::]<addr> hex\|dec\|oct\|bin\|char [<value>]` | the form the constant read by the instruction at `<addr>` is printed in |
 | `isolate [<func>::]<symbol>` | this local is its own variable: it is not merged with another |
 | `typedef <C declaration>` | intern a `struct`/`union`/`enum`/`typedef` so `type` can name it |

@@ -91,6 +91,16 @@ fn is_arm_marker(name: &str) -> bool {
     name == "$a" || name.starts_with("$a.")
 }
 
+/// Whether the image carries `$a`/`$t` mapping symbols, which state the mode of
+/// every code byte; an odd `STT_FUNC` states only its own function's.
+pub(crate) fn has_mapping_symbols(file: &object::File) -> bool {
+    file.architecture() == object::Architecture::Arm
+        && file
+            .symbols()
+            .chain(file.dynamic_symbols())
+            .any(|sym| sym.name().is_ok_and(|name| is_thumb_marker(name) || is_arm_marker(name)))
+}
+
 /// Scan an ELF object's symbols for the two ARM decode-mode conventions and emit
 /// [`ContextPaint`] facts. Shared by [`AnalysisPass::run`] and the unit tests.
 ///

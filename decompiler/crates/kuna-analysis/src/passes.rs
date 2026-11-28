@@ -1157,7 +1157,7 @@ pub fn run_listing_consumers_replaying_observed(
                         }
                         if arch.analysis_aif.enabled() && frame_aif.is_none() {
                             let probe = translate.context_scope();
-                            if let Some(scope) = &probe { let _ = scope.protect_variable(b"TMode"); }
+                            if let Some(scope) = &probe { crate::aif::protect_decode_modes(scope); }
                             let pointers = if arch.analysis_ptrentry {
                                 crate::aif::kuna_ptrentry::pointer_entry_seeds(
                                     &file, &listing, translate, std::rc::Rc::clone(code_space),

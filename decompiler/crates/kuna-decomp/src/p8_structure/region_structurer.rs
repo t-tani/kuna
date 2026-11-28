@@ -70,15 +70,40 @@
 //! instead returns to the drive without attempting that fallback. Default-OFF the whole
 //! module is dead code and output is byte-identical.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use kuna_base::error::KunaResult;
 use kuna_base::types::{int4, uintb};
 
-use crate::block::BlockGraph;
+use crate::block::{BlockGraph, DominatesMemo};
 use crate::funcdata::Funcdata;
+use crate::kuna_fasthash::{FxHashMap, FxHashSet};
 use crate::options::on_or_off;
 use crate::context::BlockId;
+use crate::p7_regions::kuna_regionid::KunaCyclicLoop;
 
 use kuna_base::marshal::ElementId;
+
+/// What one structuring round reads of the live graph more than once: the
+/// natural-loop body of each head, the front-leaf address of each component and
+/// the live components at each front-leaf address.  A schema that changes the
+/// graph returns to the round loop at once, which clears the memo, so within a
+/// round every answer stays current.
+#[derive(Default)]
+struct RoundMemo {
+    bodies: RefCell<FxHashMap<BlockId, Rc<Vec<BlockId>>>>,
+    front: RefCell<FxHashMap<BlockId, Option<uintb>>>,
+    by_addr: RefCell<Option<FxHashMap<uintb, Vec<BlockId>>>>,
+}
+
+impl RoundMemo {
+    fn clear(&self) {
+        self.bodies.borrow_mut().clear();
+        self.front.borrow_mut().clear();
+        *self.by_addr.borrow_mut() = None;
+    }
+}
 
 /// Marshaling element `<regionstructure>` (kuna).  ElementIds live in the 4000+
 /// range (the next free id after `tailcalljump` = 4101).
@@ -376,7 +401,7 @@ struct RegionStructurer<'a> {
     /// by `refine_loop_edges` to pick the loop body / single normal exit grounded
     /// in the region identifier's analysis rather than the narrower structural
     /// natural-loop walk.
-    cyclic_loops: std::collections::BTreeMap<uintb, crate::p7_regions::kuna_regionid::KunaCyclicLoop>,
+    cyclic_loops: std::collections::BTreeMap<uintb, Rc<KunaCyclicLoop>>,
     /// bblocks `BlockBasic` id → start offset, so a live `sblocks` component's
     /// front-leaf `BlockCopy` (whose `copy` is a bblocks id) resolves to its
     /// address — the key the `cyclic_loops` body/exit sets use.  Populated only
@@ -409,6 +434,8 @@ struct RegionStructurer<'a> {
     loop_cond: Option<crate::p8_structure::kuna_loopcond::Rule>,
     /// (kuna, `option loopcondhoist`) set when a loop's condition exit was kept.
     cond_used: std::cell::Cell<bool>,
+    /// What the current round has already read of the graph.
+    memo: RoundMemo,
 }
 
 impl<'a> RegionStructurer<'a> {
@@ -430,6 +457,7 @@ impl<'a> RegionStructurer<'a> {
             pending_body_addrs: std::collections::BTreeMap::new(),
             loop_cond: None,
             cond_used: std::cell::Cell::new(false),
+            memo: RoundMemo::default(),
         }
     }
 
@@ -451,12 +479,12 @@ impl<'a> RegionStructurer<'a> {
     fn with_loop_refine(
         mut self,
         loop_refine: bool,
-        cyclic_loops: Vec<crate::p7_regions::kuna_regionid::KunaCyclicLoop>,
+        cyclic_loops: Vec<KunaCyclicLoop>,
         bb_addr: std::collections::BTreeMap<BlockId, uintb>,
     ) -> Self {
         self.loop_refine = loop_refine;
         self.cyclic_loops =
-            cyclic_loops.into_iter().map(|l| (l.head_addr, l)).collect();
+            cyclic_loops.into_iter().map(|l| (l.head_addr, Rc::new(l))).collect();
         self.bb_addr = bb_addr;
         self
     }
@@ -466,9 +494,33 @@ impl<'a> RegionStructurer<'a> {
     /// (e.g. a `BlockList`) resolves through its front leaf; a leaf with no
     /// resolvable `copy` (or an unmapped id) yields `None`.
     fn component_addr(&self, bl: BlockId) -> Option<uintb> {
-        let leaf = self.graph.get_front_leaf(bl)?;
-        let bb = self.graph.block(leaf).get_copy()?;
-        self.bb_addr.get(&bb).copied()
+        if let Some(&addr) = self.memo.front.borrow().get(&bl) {
+            return addr;
+        }
+        let addr = self
+            .graph
+            .get_front_leaf(bl)
+            .and_then(|leaf| self.graph.block(leaf).get_copy())
+            .and_then(|bb| self.bb_addr.get(&bb).copied());
+        self.memo.front.borrow_mut().insert(bl, addr);
+        addr
+    }
+
+    /// Every live component whose front leaf sits at one of `addrs`.
+    fn components_at(&self, addrs: &std::collections::BTreeSet<uintb>) -> Vec<BlockId> {
+        if self.memo.by_addr.borrow().is_none() {
+            let mut by_addr: FxHashMap<uintb, Vec<BlockId>> = FxHashMap::default();
+            for i in 0..self.size() {
+                let comp = self.component(i);
+                if let Some(a) = self.component_addr(comp) {
+                    by_addr.entry(a).or_default().push(comp);
+                }
+            }
+            *self.memo.by_addr.borrow_mut() = Some(by_addr);
+        }
+        let by_addr = self.memo.by_addr.borrow();
+        let by_addr = by_addr.as_ref().expect("components_at: index just built");
+        addrs.iter().filter_map(|a| by_addr.get(a)).flatten().copied().collect()
     }
 
     /// Attach the precomputed switch/jump-table maps (Inc 4 switch schema).
@@ -737,6 +789,7 @@ impl<'a> RegionStructurer<'a> {
         // is bounded by `cap`.
         let mut precond_rounds: i64 = 0;
         loop {
+            self.memo.clear();
             if deadline.is_some_and(crate::decompile_drive::budget_spent) {
                 crate::decompile_drive::note_budget_site(|| "region structuring".to_string());
                 return Ok(false);
@@ -752,6 +805,7 @@ impl<'a> RegionStructurer<'a> {
 
         let mut rounds: i64 = 0;
         while self.size() > 1 {
+            self.memo.clear();
             if deadline.is_some_and(crate::decompile_drive::budget_spent) {
                 crate::decompile_drive::note_budget_site(|| "region structuring".to_string());
                 return Ok(false);
@@ -1759,14 +1813,17 @@ impl<'a> RegionStructurer<'a> {
     }
 
 
-    /// Compute the natural-loop body of `head`: starting from each latch (a
-    /// back-edge source into `head`), walk predecessors that are dominated by
-    /// `head`, collecting every node on a path back to `head`.  Classic
-    /// natural-loop body, computed over the live `sblocks` graph using the
-    /// dominator info (`immed_dom`/`index`) copied from `bblocks`.
-    fn natural_loop_body(&self, head: BlockId) -> Vec<BlockId> {
+    /// The natural-loop body of `head`: starting from each latch (a back-edge
+    /// source into `head`), walk predecessors that are dominated by `head`,
+    /// collecting every node on a path back to `head`.  Classic natural-loop
+    /// body, computed over the live `sblocks` graph using the dominator info
+    /// (`immed_dom`/`index`) copied from `bblocks`, once per round per head.
+    fn natural_loop_body(&self, head: BlockId) -> Rc<Vec<BlockId>> {
+        if let Some(body) = self.memo.bodies.borrow().get(&head) {
+            return Rc::clone(body);
+        }
         let mut body: Vec<BlockId> = vec![head];
-        let mut in_body = std::collections::BTreeSet::new();
+        let mut in_body = FxHashSet::default();
         in_body.insert(head);
         // Seed with latches (back-edge sources into head).
         let hb = self.graph.block(head);
@@ -1781,6 +1838,7 @@ impl<'a> RegionStructurer<'a> {
             }
         }
         // Walk predecessors that are dominated by head (so we stay inside the loop).
+        let mut dominated = DominatesMemo::new(head);
         while let Some(cur) = stack.pop() {
             let cb = self.graph.block(cur);
             for j in 0..cb.size_in() {
@@ -1789,13 +1847,15 @@ impl<'a> RegionStructurer<'a> {
                     continue;
                 }
                 // Only nodes dominated by head belong to the natural loop.
-                if self.graph.dominates(head, Some(p)) {
+                if self.graph.dominates_memo(&mut dominated, Some(p)) {
                     in_body.insert(p);
                     body.push(p);
                     stack.push(p);
                 }
             }
         }
+        let body = Rc::new(body);
+        self.memo.bodies.borrow_mut().insert(head, Rc::clone(&body));
         body
     }
 
@@ -2411,7 +2471,7 @@ impl<'a> RegionStructurer<'a> {
         // dominated switch-case successors a structural natural-loop walk misses).
         // The loop is keyed by its head's basic-block start address.
         let head_addr = self.component_addr(head);
-        let ri_loop = head_addr.and_then(|a| self.cyclic_loops.get(&a).cloned());
+        let ri_loop = head_addr.and_then(|a| self.cyclic_loops.get(&a)).map(Rc::clone);
 
         // Build the live loop-body component set + exit-address set, either from the
         // RI projection (preferred) or the structural natural-loop walk (fallback,
@@ -2419,26 +2479,17 @@ impl<'a> RegionStructurer<'a> {
         // sees).  A live component is "in the body" when its front-leaf address is
         // in the RI body set.
         let dbg = std::env::var_os("KUNA_RS_DEBUG").is_some();
-        let (in_body, exit_addrs): (std::collections::BTreeSet<BlockId>, Option<std::collections::BTreeSet<uintb>>) =
+        let (in_body, exit_addrs): (std::collections::BTreeSet<BlockId>, Option<&std::collections::BTreeSet<uintb>>) =
             match &ri_loop {
                 Some(l) => {
-                    let mut s = std::collections::BTreeSet::new();
-                    let n = self.size();
-                    for i in 0..n {
-                        let comp = self.component(i);
-                        if let Some(a) = self.component_addr(comp) {
-                            if l.body.contains(&a) {
-                                s.insert(comp);
-                            }
-                        }
-                    }
                     // `head` must be in the body set (it carries the head address).
-                    s.insert(head);
-                    (s, Some(l.exits.clone()))
+                    let mut comps = self.components_at(&l.body);
+                    comps.push(head);
+                    (comps.into_iter().collect(), Some(&l.exits))
                 }
                 None => {
                     let body = self.natural_loop_body(head);
-                    (body.into_iter().collect(), None)
+                    (body.iter().copied().collect(), None)
                 }
             };
 
@@ -2497,7 +2548,7 @@ impl<'a> RegionStructurer<'a> {
         //     normal-exit is the post-order-earliest successor; lowest address is a
         //     deterministic, region-grounded surrogate).  Without RI data, fall
         //     back to the most-targeted exit (ties by index).
-        let normal_exit = self.choose_normal_exit_grounded(&exit_edges, &exit_addrs);
+        let normal_exit = self.choose_normal_exit_grounded(&exit_edges, exit_addrs);
 
         if dbg {
             eprintln!(
@@ -2631,7 +2682,7 @@ impl<'a> RegionStructurer<'a> {
     fn choose_normal_exit_grounded(
         &self,
         exit_edges: &[(BlockId, int4, BlockId)],
-        exit_addrs: &Option<std::collections::BTreeSet<uintb>>,
+        exit_addrs: Option<&std::collections::BTreeSet<uintb>>,
     ) -> Option<BlockId> {
         if let Some(addrs) = exit_addrs {
             if !addrs.is_empty() {
@@ -2893,9 +2944,7 @@ impl<'a> RegionStructurer<'a> {
         if self.loop_refine {
             for &h in self.collect_loop_heads().iter() {
                 if self.is_switch_bodied_loop_head(h) {
-                    for bl in self.natural_loop_body(h) {
-                        protected.insert(bl);
-                    }
+                    protected.extend(self.natural_loop_body(h).iter().copied());
                 }
             }
         }
@@ -3580,5 +3629,78 @@ mod tests {
         st.pending_inf_loops.insert(0x2000);
         st.pending_body_addrs.insert(0x2000, [0x1000].into_iter().collect());
         assert!(!st.has_stranded_component());
+    }
+
+    /// `graph` with every block a `BlockCopy` of its own basic block at
+    /// `0x1000 * (i + 1)`, loops and dominators computed as `Funcdata` does.
+    fn addressed_graph(
+        n: usize,
+        edges: &[(usize, usize)],
+    ) -> (BlockGraph, BlockId, Vec<BlockId>, std::collections::BTreeMap<BlockId, uintb>) {
+        let (mut g, root, b) = graph(n, edges);
+        let mut bb_addr = std::collections::BTreeMap::new();
+        for (i, &block) in b.iter().enumerate() {
+            let original = g.arena.insert(FlowBlock::new_kind(BlockKind::Graph));
+            *g.block_mut(block).kind_mut() = BlockKind::Copy { copy: Some(original) };
+            bb_addr.insert(original, 0x1000 * (i as uintb + 1));
+        }
+        let mut roots = vec![b[0]];
+        g.structure_loops(root, &mut roots);
+        g.calc_forward_dominator(root, &roots);
+        (g, root, b, bb_addr)
+    }
+
+    #[test]
+    fn a_loop_body_is_read_once_per_round() {
+        let (mut g, root, b, bb_addr) = addressed_graph(5, &[(0, 1), (1, 2), (2, 3), (3, 1), (3, 4)]);
+        let st = RegionStructurer::new(&mut g, root).with_loop_refine(true, Vec::new(), bb_addr);
+        let body = st.natural_loop_body(b[1]);
+        let set: std::collections::BTreeSet<BlockId> = body.iter().copied().collect();
+        assert_eq!(set, [b[1], b[2], b[3]].into_iter().collect());
+        assert!(Rc::ptr_eq(&body, &st.natural_loop_body(b[1])));
+        assert_eq!(st.component_addr(b[3]), Some(0x4000));
+        st.memo.clear();
+        assert!(!Rc::ptr_eq(&body, &st.natural_loop_body(b[1])));
+        assert_eq!(*st.natural_loop_body(b[1]), *body);
+    }
+
+    #[test]
+    fn components_at_an_address_are_every_live_component_there() {
+        let (mut g, root, b, mut bb_addr) = addressed_graph(3, &[(0, 1), (1, 2)]);
+        let shared = match g.block(b[2]).kind() {
+            BlockKind::Copy { copy } => copy.unwrap(),
+            _ => unreachable!(),
+        };
+        bb_addr.insert(shared, 0x2000);
+        let st = RegionStructurer::new(&mut g, root).with_loop_refine(true, Vec::new(), bb_addr);
+        let found: std::collections::BTreeSet<BlockId> =
+            st.components_at(&[0x2000, 0x5000].into_iter().collect()).into_iter().collect();
+        assert_eq!(found, [b[1], b[2]].into_iter().collect());
+        let mut scanned = std::collections::BTreeSet::new();
+        for i in 0..st.size() {
+            let comp = st.component(i);
+            if st.component_addr(comp) == Some(0x2000) {
+                scanned.insert(comp);
+            }
+        }
+        assert_eq!(found, scanned);
+    }
+
+    #[test]
+    fn a_region_loop_is_refined_from_its_addresses() {
+        let edges = [(0, 1), (1, 2), (1, 3), (2, 1), (2, 3)];
+        let (mut g, root, b, bb_addr) = addressed_graph(4, &edges);
+        let ri = KunaCyclicLoop {
+            head_addr: 0x2000,
+            body: [0x2000, 0x3000].into_iter().collect(),
+            exits: [0x4000].into_iter().collect(),
+        };
+        let mut st = RegionStructurer::new(&mut g, root).with_loop_refine(true, vec![ri], bb_addr);
+        st.loop_refine = true;
+        assert_eq!(st.refine_loop_edges(b[1]).unwrap(), LoopRefineOutcome::Progressed);
+        let latch = g.block(b[2]);
+        let exit = (0..latch.size_out()).find(|&e| latch.get_out(e) == b[3]).unwrap();
+        assert!(latch.is_goto_out(exit));
+        assert!(!g.block(b[1]).is_goto_out(0) && !g.block(b[1]).is_goto_out(1));
     }
 }

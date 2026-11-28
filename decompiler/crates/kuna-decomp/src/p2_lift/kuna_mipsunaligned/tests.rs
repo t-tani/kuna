@@ -83,6 +83,41 @@ fn interleaved_pairs_both_pair() {
 }
 
 #[test]
+fn a_gcc_scheduled_copy_pairs_its_distant_halves_and_keeps_their_neighbours() {
+    // hostapd `radius_msg_verify_msg_auth` 0x40eaac: partners 5, 8 and 10
+    // apart; the two trailing left halves pair outside the run.
+    let words = [
+        lwl(10, 0, 17),
+        lwl(5, 4, 2),
+        lwl(6, 8, 2),
+        lwl(7, 12, 2),
+        lwl(8, 16, 2),
+        lwl(9, 4, 17),
+        lwr(5, 7, 2),
+        lwr(6, 11, 2),
+        lwr(7, 15, 2),
+        lwr(8, 19, 2),
+        lwr(10, 3, 17),
+        lwl(3, 8, 17),
+        lwl(4, 12, 17),
+        lwr(9, 7, 17),
+    ];
+    let found = pairs_in(&[(0x40eaac, words.to_vec())], true, false, false, &[], &|_| false);
+    let expect: Vec<u64> = (0..14).filter(|k| ![11, 12].contains(k)).map(|k| 0x40eaac + 4 * k).collect();
+    assert_eq!(found, expect);
+}
+
+#[test]
+fn a_partner_beyond_the_reach_is_left_alone() {
+    let mut words = vec![lwl(3, 0, 2)];
+    words.extend(std::iter::repeat_n(move_(8, 9), REACH));
+    words.push(lwr(3, 3, 2));
+    assert!(pairs(&words, true).is_empty());
+    words.remove(1);
+    assert_eq!(pairs(&words, true), vec![0x1000, 0x1000 + 4 * REACH as u64]);
+}
+
+#[test]
 fn a_left_half_before_a_lone_half_is_dropped() {
     let words = [lwl(3, 0, 2), lwr(5, 3, 6), lwr(3, 3, 2)];
     assert!(pairs(&words, true).is_empty());

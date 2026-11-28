@@ -896,12 +896,17 @@ fn descend(
         let hi = extent_entries.range(from + 1..).next().copied();
         function_tables.as_ref()?.next_after(translate, &code_space, data_space.as_ref(), &exec, lo, hi, table)
     };
+    // (kuna `gpswitch`) The `$gp` a MIPS function dispatches through, known
+    // at every dispatch of the function (`kuna_gpswitch`).
+    let gp = pool.as_ref().and_then(|_| super::kuna_gpswitch::Gp::new(file, translate, data_space.as_ref()));
     let reach = kuna_switchtable::Reach {
         max_entries,
         preserved: &preserved,
         settled: false,
         named: Some(&named),
         next_table: arch.switch_extent.then_some(&next_table),
+        gp: gp.as_ref(),
+        entry: None,
     };
     let arm = file.architecture() == object::Architecture::Arm;
     let pic_image = pool.as_ref().map(|pool| kuna_picpool::Image {
@@ -1288,7 +1293,7 @@ fn descend(
                         Some(&branch),
                         p,
                         exec,
-                        &reach,
+                        &kuna_switchtable::Reach { entry: Some(entry), ..reach },
                         thumb_tables.as_ref(),
                     );
                 }
@@ -1549,7 +1554,7 @@ fn descend(
                             branch,
                             p,
                             exec,
-                            &reach,
+                            &kuna_switchtable::Reach { entry: Some(entry), ..reach },
                             thumb_tables.as_ref(),
                         );
                         if let (Some(gap), Some(branch)) = (read.gap, branch) {
@@ -1597,7 +1602,8 @@ fn descend(
                 let callind = cap.ops().iter().find(|o| o.opcode == OpCode::CPUI_CALLIND).and_then(|o| o.ins.first());
                 if let (Some(p), Some(callind)) = (pool.as_ref(), callind) {
                     let mut read = kuna_switchtable::register_targets(
-                        translate, &code_space, data_space.as_ref(), &|a| st.decoded.contains(&a), vma, callind, p, &exec, &reach,
+                        translate, &code_space, data_space.as_ref(), &|a| st.decoded.contains(&a), vma, callind, p, &exec,
+                        &kuna_switchtable::Reach { entry: Some(entry), ..reach },
                     );
                     if read.stated.is_none() && !read.cases.is_empty() {
                         call_sites.push((vma, callind.clone()));
@@ -1792,7 +1798,7 @@ fn gap_entries(
         return Vec::new();
     }
     let mut listing = partition_listing(partition, funcs, coverage);
-    let _probe = crate::aif::arm_gap_probe_scope(translate);
+    let _probe = crate::aif::gap_probe_scope(translate);
     render_fingerprints(&mut listing, funcs, arch, translate, code_space, partition, contexts);
     let poolslide = (arch.analysis_aifpoolslide && crate::loadimage_object::is_arm32_language(&arch.archid))
         .then_some(arch);

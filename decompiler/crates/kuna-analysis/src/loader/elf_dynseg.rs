@@ -32,6 +32,13 @@
 //! is in the map — so the executable segment is handed to them whole and the
 //! relocation slots decide which instructions were stubs.
 //!
+//! [`dynamic_tags`], [`dynamic_symbols`] and [`load_bytes_from`]
+//! are the same segment-only route for the readers that are positional rather
+//! than relocation-driven: the MIPS primary GOT (`kuna_mipsgot`), whose layout
+//! `DT_MIPS_*` states and whose symbols `DT_SYMTAB` lists up to
+//! `DT_MIPS_SYMTABNO`, and the defined functions a sectionless image otherwise
+//! has no name for.
+//!
 //! Total and non-panicking: a truncated, hostile or simply sectionless-and-static
 //! file yields `None`/empty and leaves the caller's behavior unchanged.
 
@@ -44,6 +51,7 @@ const PF_X: u32 = 1;
 const DT_NULL: u64 = 0;
 const DT_PLTRELSZ: u64 = 2;
 const DT_PLTGOT: u64 = 3;
+const DT_HASH: u64 = 4;
 const DT_STRTAB: u64 = 5;
 const DT_SYMTAB: u64 = 6;
 const DT_RELA: u64 = 7;
@@ -53,6 +61,63 @@ const DT_REL: u64 = 17;
 const DT_RELSZ: u64 = 18;
 const DT_PLTREL: u64 = 20;
 const DT_JMPREL: u64 = 23;
+const DT_GNU_HASH: u64 = 0x6fff_fef5;
+const DT_MIPS_SYMTABNO: u64 = 0x7000_0011;
+
+/// `SHN_LORESERVE`: the first `st_shndx` that names no section.
+const SHN_LORESERVE: u16 = 0xff00;
+
+/// One dynamic symbol as the segment reader (or, through
+/// [`DynSym::from_object`], the section reader) presents it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DynSym {
+    /// Index in the dynamic symbol table.
+    pub index: u64,
+    /// `@VERSION` stripped; never empty.
+    pub name: Vec<u8>,
+    /// `st_info`: `ELF_ST_TYPE` in the low nibble.
+    pub st_info: u8,
+    /// `st_shndx`.
+    pub shndx: u16,
+    pub value: u64,
+    pub size: u64,
+}
+
+impl DynSym {
+    /// `ELF_ST_TYPE`.
+    pub fn kind(&self) -> u8 {
+        self.st_info & 0xf
+    }
+
+    /// `SHN_UNDEF`: an import placeholder.
+    pub fn is_undefined(&self) -> bool {
+        self.shndx == 0
+    }
+
+    /// Defined in one of the image's sections: not undefined, absolute, common
+    /// or any other reserved index.
+    pub fn in_section(&self) -> bool {
+        self.shndx != 0 && self.shndx < SHN_LORESERVE
+    }
+
+    /// The same symbol as `object`'s section reader hands it out.
+    pub fn from_object<'a>(sym: &impl object::read::ObjectSymbol<'a>) -> Option<DynSym> {
+        use object::{SymbolFlags, SymbolSection};
+        let name = match sym.name_bytes() {
+            Ok(n) if !n.is_empty() => super::elf_plt::strip_version(n),
+            _ => return None,
+        };
+        let SymbolFlags::Elf { st_info, .. } = sym.flags() else { return None };
+        let shndx = match sym.section() {
+            SymbolSection::Undefined => 0,
+            SymbolSection::Section(index) => u16::try_from(index.0).unwrap_or(SHN_LORESERVE),
+            SymbolSection::Absolute => 0xfff1,
+            SymbolSection::Common => 0xfff2,
+            _ => SHN_LORESERVE,
+        };
+        Some(DynSym { index: sym.index().0 as u64, name, st_info, shndx, value: sym.address(), size: sym.size() })
+    }
+}
 
 /// The import facts recoverable from the dynamic segment alone.
 pub(crate) struct DynImports {
@@ -194,7 +259,7 @@ pub(crate) fn exec_segments(bytes: &[u8]) -> Vec<(u64, &[u8])> {
 /// present dynamic segment is a legitimate answer — the image imports nothing.
 pub(crate) fn dynamic_imports(bytes: &[u8]) -> Option<DynImports> {
     let img = Image::parse(bytes)?;
-    let tags = dynamic_tags(&img)?;
+    let tags = dynamic_tags(bytes)?;
 
     let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
     let pltgot = get(DT_PLTGOT);
@@ -231,23 +296,115 @@ pub(crate) fn dynamic_imports(bytes: &[u8]) -> Option<DynImports> {
 }
 
 /// The `(d_tag, d_un)` pairs of the `PT_DYNAMIC` segment, up to `DT_NULL`.
-fn dynamic_tags(img: &Image) -> Option<Vec<(u64, u64)>> {
+/// `None` for a non-ELF or an image without the segment (a static link).
+pub(crate) fn dynamic_tags(bytes: &[u8]) -> Option<Vec<(u64, u64)>> {
+    let img = Image::parse(bytes)?;
     let (_, _, off, _, filesz) = *img.phdrs.iter().find(|&&(t, ..)| t == PT_DYNAMIC)?;
     let off = usize::try_from(off).ok()?;
     let filesz = usize::try_from(filesz).ok()?;
-    let entsz = if img.is64 { 16 } else { 8 };
+    let data = bytes.get(off..off.checked_add(filesz)?.min(bytes.len()))?;
+    Some(dynamic_entries(data, img.is64, img.le))
+}
+
+/// The `(d_tag, d_un)` pairs of `.dynamic`-shaped bytes, up to `DT_NULL`.
+pub(crate) fn dynamic_entries(data: &[u8], is64: bool, le: bool) -> Vec<(u64, u64)> {
+    let width = if is64 { 8 } else { 4 };
+    let word = |b: &[u8]| -> u64 {
+        let fold = |acc: u64, b: &u8| (acc << 8) | u64::from(*b);
+        if le { b.iter().rev().fold(0, fold) } else { b.iter().fold(0, fold) }
+    };
     let mut out = Vec::new();
-    let mut at = off;
-    while at + entsz <= off.checked_add(filesz)? && at + entsz <= img.bytes.len() {
-        let tag = img.wordat(at)?;
-        let val = img.wordat(at + entsz / 2)?;
+    for entry in data.chunks_exact(width * 2) {
+        let (tag, val) = (word(&entry[..width]), word(&entry[width..]));
         if tag == DT_NULL {
             break;
         }
         out.push((tag, val));
-        at += entsz;
     }
-    Some(out)
+    out
+}
+
+/// The dynamic symbols of an image, from `DT_SYMTAB`/`DT_STRTAB` through the
+/// `PT_LOAD` map, index 1 onwards; a symbol with no name is left out.
+///
+/// The table's length is not a dynamic tag: it is `DT_MIPS_SYMTABNO` on MIPS,
+/// the `nchain` of `DT_HASH`, or one past the highest index a `DT_GNU_HASH`
+/// chain reaches. Empty when none of the three is there, when there is no
+/// `PT_DYNAMIC` or the file is not an ELF.
+pub(crate) fn dynamic_symbols(bytes: &[u8]) -> Vec<DynSym> {
+    let Some(img) = Image::parse(bytes) else { return Vec::new() };
+    let Some(tags) = dynamic_tags(bytes) else { return Vec::new() };
+    let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+    let (Some(symtab), Some(strtab)) = (get(DT_SYMTAB), get(DT_STRTAB)) else { return Vec::new() };
+    let abi_syment = if img.is64 { 24 } else { 16 };
+    let syment = get(DT_SYMENT).filter(|&s| s >= abi_syment).unwrap_or(abi_syment);
+    let count = get(DT_MIPS_SYMTABNO)
+        .or_else(|| img.off_of(get(DT_HASH)?.checked_add(4)?).and_then(|off| img.u32at(off)).map(u64::from))
+        .or_else(|| gnu_hash_count(&img, get(DT_GNU_HASH)?));
+    let Some(count) = count else { return Vec::new() };
+    let count = count.min(bytes.len() as u64 / syment);
+    let mut out = Vec::new();
+    for index in 1..count {
+        let Some(off) = index.checked_mul(syment).and_then(|d| symtab.checked_add(d)).and_then(|v| img.off_of(v))
+        else {
+            break;
+        };
+        let (Some(st_name), Some(value), Some(size), Some(st_info), Some(shndx)) = (if img.is64 {
+            (img.u32at(off), img.u64at(off + 8), img.u64at(off + 16), bytes.get(off + 4).copied(), img.u16at(off + 6))
+        } else {
+            (img.u32at(off), img.u32at(off + 4).map(u64::from), img.u32at(off + 8).map(u64::from), bytes.get(off + 12).copied(), img.u16at(off + 14))
+        }) else {
+            break;
+        };
+        if st_name == 0 {
+            continue;
+        }
+        let Some(name) = strtab.checked_add(u64::from(st_name)).and_then(|v| img.cstr_at(v)) else { continue };
+        if name.is_empty() {
+            continue;
+        }
+        out.push(DynSym { index, name: super::elf_plt::strip_version(name), st_info, shndx, value, size });
+    }
+    out
+}
+
+/// One past the highest symbol index a `DT_GNU_HASH` table's chains reach.
+fn gnu_hash_count(img: &Image, table: u64) -> Option<u64> {
+    let off = img.off_of(table)?;
+    let (nbuckets, symoffset, bloom_size) = (img.u32at(off)?, img.u32at(off + 4)?, img.u32at(off + 8)?);
+    let bloom_word = if img.is64 { 8usize } else { 4 };
+    let buckets = off.checked_add(16)?.checked_add((bloom_size as usize).checked_mul(bloom_word)?)?;
+    let chains = buckets.checked_add((nbuckets as usize).checked_mul(4)?)?;
+    let mut last = symoffset.max(1) as u64;
+    for b in 0..nbuckets as usize {
+        let mut index = img.u32at(buckets + b * 4)?;
+        if index < symoffset {
+            continue;
+        }
+        loop {
+            last = last.max(u64::from(index) + 1);
+            let chain = chains.checked_add(((index - symoffset) as usize).checked_mul(4)?)?;
+            if img.u32at(chain)? & 1 != 0 {
+                break;
+            }
+            index = index.checked_add(1)?;
+        }
+    }
+    Some(last)
+}
+
+/// The file bytes from `vma` to the end of the `PT_LOAD` that backs it.
+pub(crate) fn load_bytes_from(bytes: &[u8], vma: u64) -> Option<&[u8]> {
+    let img = Image::parse(bytes)?;
+    for &(p_type, _, off, vaddr, filesz) in &img.phdrs {
+        if p_type != PT_LOAD || filesz == 0 || vma < vaddr || vma - vaddr >= filesz {
+            continue;
+        }
+        let start = usize::try_from(off.checked_add(vma - vaddr)?).ok()?;
+        let end = usize::try_from(off.checked_add(filesz)?).ok()?;
+        return bytes.get(start..end.min(bytes.len()));
+    }
+    None
 }
 
 /// Walk one `RELA`/`REL` table, inserting `r_offset → symbol name` for every

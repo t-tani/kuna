@@ -17,7 +17,7 @@
 //! The scan reads the image's executable ranges. A half starts a pair when its
 //! partner -- the other half of the same width, with the same base and data
 //! registers, at the offset three (seven) bytes away on the side the target's
-//! byte order puts it -- follows within five instructions, and on the way
+//! byte order puts it -- follows within twelve instructions, and on the way
 //! nothing writes the base register, nothing reads or writes the data register
 //! of a load or writes that of a store, and no control transfer comes before
 //! the partner except one whose delay slot holds it (not a branch-likely,
@@ -39,8 +39,13 @@ use crate::architecture::Architecture;
 
 const PAIR_FLAG: &[u8] = b"PAIR_INSTRUCTION_FLAG";
 
-/// How many instructions after a half its partner may come.
-const REACH: usize = 5;
+/// How many instructions after a half its partner may come. GCC schedules a
+/// multi-word unaligned copy as all its left halves then all its right
+/// halves, with other pairs interleaved, so a partner sits up to twelve
+/// instructions away (measured on uClibc / glibc MIPS32 firmware: distances
+/// 1-12, none beyond); five left a quarter of the pairs to the per-half
+/// semantics and, through the leak rule, their in-reach neighbours with them.
+const REACH: usize = 12;
 
 /// How many bytes of code one read of the image takes.
 const CHUNK: u64 = 1 << 20;

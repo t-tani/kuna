@@ -769,6 +769,10 @@ pub struct AnalysisOutput {
     /// (kuna `armframes`) What whole-image frame recovery decided, for a
     /// `--jobs` worker to replay.
     pub arm_frames: Option<crate::aif::kuna_framereplay::ArmFrameReplay>,
+    /// What a pass says about an input it was configured with and did not use
+    /// (a signature file built for another processor), one line each. The
+    /// commit appends them to the program's load notes.
+    pub notes: Vec<String>,
 }
 
 impl AnalysisOutput {
@@ -980,6 +984,7 @@ impl AnalysisOutput {
         self.format_sites.extend(other.format_sites);
         self.libctypes_glibc |= other.libctypes_glibc;
         self.libctypes_refused |= other.libctypes_refused;
+        self.notes.extend(other.notes);
         if other.arm_frames.is_some() {
             self.arm_frames = other.arm_frames;
         }

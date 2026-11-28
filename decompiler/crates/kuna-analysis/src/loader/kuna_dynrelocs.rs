@@ -198,12 +198,17 @@ fn implicit_addend(file: &object::File, vma: u64, width: usize, le: bool) -> Opt
 /// Returns an empty result whenever the file is neither an ELF
 /// nor a Mach-O (a Mach-O answers [`macho_chained`]), the
 /// file is an `ET_REL` object (the `relocobjects` path owns those), or the
-/// machine is not one of the four handled. Never errors: a malformed entry is
-/// skipped, never applied on a guess.
+/// machine is not one of the four handled. A MIPS image has no records for its
+/// primary GOT; its knowable slots are the import slots whose value is a PLT
+/// entry of the image (`kuna_mipsgot::plt_slot_fixups`). Never errors: a
+/// malformed entry is skipped, never applied on a guess.
 pub fn resolve(file: &object::File, bytes: &[u8]) -> DynRelocs {
     let mut out = DynRelocs::default();
     if file.format() == object::BinaryFormat::MachO {
         return macho_chained(file, bytes);
+    }
+    if file.format() == object::BinaryFormat::Elf && super::kuna_mipsabi::is_mips(file.architecture()) {
+        return super::kuna_mipsgot::plt_slot_fixups(file, bytes);
     }
     let Some(table) = ElfTable::new(file).filter(|table| table.triple.is_some()) else {
         return out;

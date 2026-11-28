@@ -63,6 +63,7 @@ mod kuna_regcarry;
 mod kuna_ppclocalentry;
 mod kuna_pltstub;
 mod kuna_a64switch;
+mod kuna_gpswitch;
 mod kuna_switchextent;
 mod kuna_switchtable;
 mod kuna_thumbswitch;
@@ -501,6 +502,8 @@ impl Listing {
         let a32_tables = a32_pool.as_ref().map(|pool| kuna_a32switch::A32Tables::new(arch, pool));
         let a64_pool = kuna_a64switch::applies(file).then(|| kuna_poolref::PoolImage::new(file)).flatten();
         let a64_tables = a64_pool.as_ref().map(|pool| kuna_a64switch::A64Tables::new(arch, pool, seeds));
+        let mips_pool = kuna_gpswitch::applies(file).then(|| kuna_poolref::PoolImage::new(file)).flatten();
+        let mips_tables = mips_pool.as_ref().and_then(|pool| kuna_gpswitch::MipsTables::new(file, arch, pool));
         let x86_tables = arch
             .analysis_x86listingswitch
             .then(|| kuna_x86listingswitch::X86Tables::new(file, arch))
@@ -525,6 +528,7 @@ impl Listing {
             tables.as_ref(),
             a32_tables.as_ref(),
             a64_tables.as_ref(),
+            mips_tables.as_ref(),
             x86_tables.as_ref(),
             memo,
         );
@@ -602,6 +606,7 @@ impl Listing {
             detail,
             /* want_stack_callbacks = */ false,
             &WalkPlan::serial(),
+            None,
             None,
             None,
             None,

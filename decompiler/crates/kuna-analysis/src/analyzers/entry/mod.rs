@@ -310,7 +310,9 @@ impl AnalysisPass for FuncStartPatternPass {
         ) {
             return out;
         }
-        out.entries = full_pattern_starts(ctx.file);
+        let hits = full_pattern_hits(ctx.file);
+        out.context_paints = pattern_mode_paints(&hits);
+        out.entries = hits.into_iter().map(|hit| hit.vma).collect();
         out
     }
 }
@@ -324,6 +326,11 @@ impl AnalysisPass for FuncStartPatternPass {
 /// This is the testable seam (drive it over fixture bytes); it parallels
 /// [`collect_entries`] but is the *full-pattern* superset, gated default-off.
 pub fn full_pattern_starts(file: &object::File) -> Vec<u64> {
+    full_pattern_hits(file).into_iter().map(|hit| hit.vma).collect()
+}
+
+/// [`full_pattern_starts`] with each start's `<setcontext>`, sorted by VMA.
+pub fn full_pattern_hits(file: &object::File) -> Vec<patterns::PatternHit> {
     let Some(set) =
         patterns::for_arch(file.architecture(), file.is_little_endian())
     else {
@@ -335,13 +342,14 @@ pub fn full_pattern_starts(file: &object::File) -> Vec<u64> {
     let named = elfv1_named_starts(file);
 
     // Sweep every executable section with the full pattern set.
-    let mut cand: Vec<u64> = Vec::new();
+    let mut cand: Vec<patterns::PatternHit> = Vec::new();
     for (addr, _hi, data) in &execs {
-        cand.extend(set.scan(*addr, data));
+        cand.extend(set.scan_hits(*addr, data));
     }
 
-    let mut out: Vec<u64> = Vec::new();
-    for vma in cand {
+    let mut out: Vec<patterns::PatternHit> = Vec::new();
+    for hit in cand {
+        let vma = hit.vma;
         if vma == 0 {
             continue;
         }
@@ -352,11 +360,24 @@ pub fn full_pattern_starts(file: &object::File) -> Vec<u64> {
         if funcsyms.binary_search(&vma).is_ok() || guess_inside {
             continue;
         }
-        out.push(vma);
+        out.push(hit);
     }
-    out.sort_unstable();
-    out.dedup();
+    out.sort_unstable_by_key(|hit| hit.vma);
+    out.dedup_by_key(|hit| hit.vma);
     out
+}
+
+/// The decode mode each pattern hit's `<setcontext>` asks for, as the point
+/// paint `arm_markers` emits for an odd `STT_FUNC`: the mode holds from the hit
+/// to the next change point. The Listing walk reads the same paints through
+/// `ContextPainter` and carries them along the hit's flow (`armwalkmode`).
+pub fn pattern_mode_paints(hits: &[patterns::PatternHit]) -> Vec<ContextPaint> {
+    hits.iter()
+        .filter_map(|hit| {
+            let context = hit.context?;
+            Some(ContextPaint { addr: hit.vma, end: None, var: context.var, value: context.value })
+        })
+        .collect()
 }
 
 /// The extents of every defined function symbol that states its size, as
@@ -1083,6 +1104,9 @@ fn section_bytes_containing(file: &object::File, vma: u64) -> Option<(u64, Vec<u
 ///   (`ldr r0,[GOT_base, #off]`); the GOT slot is `.got + off`, again carrying an
 ///   `R_ARM_RELATIVE` whose in-place target is `main` (with the Thumb LSB set,
 ///   masked off) — [`arm_main_target`].
+/// - **PowerPC 32** (`main` in a `.rodata` table): glibc's `start.S` points `r8`
+///   at `start_addresses` (`lis r8,hi; lwzu r13,lo(r8)`), whose second word is
+///   `main` — [`ppc32_main_target`].
 ///
 /// All non-x86 paths cross-check the decoded slot against the RELATIVE-target map
 /// and validate the resolved VMA is inside an executable section *before*
@@ -1097,6 +1121,7 @@ fn libc_start_main_target(file: &object::File, entry: u64) -> Option<u64> {
         A::Aarch64 | A::Aarch64_Ilp32 => aarch64_main_target(file, entry),
         A::Arm => arm_main_target(file, entry),
         A::Riscv64 | A::Riscv32 => riscv_main_target(file, entry),
+        A::PowerPc => ppc32_main_target(file, entry),
         _ => None,
     }
 }
@@ -1333,6 +1358,34 @@ fn riscv_main_target(file: &object::File, entry: u64) -> Option<u64> {
     None
 }
 
+/// glibc PPC32 `start.S`: `_start` loads `r8 = &start_addresses` (`lis r8,hi`
+/// then `lwzu r13,lo(r8)`), a `.rodata` table `{_SDA_BASE_, main,
+/// __libc_csu_init, __libc_csu_fini}`, and branches to `__libc_start_main`
+/// (through a BSS-PLT entry on a pre-secure-plt toolchain). `main` is the
+/// table's second word, validated inside an executable section as the other
+/// arms do. The pair is matched within the first 16 words of `_start`.
+fn ppc32_main_target(file: &object::File, entry: u64) -> Option<u64> {
+    let be = !file.is_little_endian();
+    let word = |sec_addr: u64, data: &[u8], vma: u64| -> Option<u32> {
+        let off = usize::try_from(vma.checked_sub(sec_addr)?).ok()?;
+        let b: [u8; 4] = data.get(off..off + 4)?.try_into().ok()?;
+        Some(if be { u32::from_be_bytes(b) } else { u32::from_le_bytes(b) })
+    };
+    let (text_addr, text) = section_bytes_containing(file, entry)?;
+    let table = (0..16u64).find_map(|i| {
+        let lis = word(text_addr, &text, entry + 4 * i)?;
+        let lwzu = word(text_addr, &text, entry + 4 * i + 4)?;
+        // lis r8,hi = addis r8,0,hi (0x3d00_hhhh); lwzu r13,lo(r8) (0x85a8_llll).
+        (lis >> 16 == 0x3d00 && lwzu >> 16 == 0x85a8).then(|| {
+            ((lis & 0xffff) << 16).wrapping_add((lwzu & 0xffff) as u16 as i16 as i32 as u32)
+        })
+    })?;
+    let main_slot = u64::from(table) + 4;
+    let (tab_addr, tab) = section_bytes_containing(file, main_slot)?;
+    let main = u64::from(word(tab_addr, &tab, main_slot)?);
+    in_executable_section(&executable_sections(file), main).then_some(main)
+}
+
 /// ARM/Thumb PIE `_start` idiom: `main` is loaded into `r0` GOT-*relatively*
 /// (`ldr.w r0,[GOT_base, r0]`, the GOT base computed from the literal pool, the
 /// index a small per-symbol GOT offset). Rather than fully simulate the
@@ -1407,8 +1460,9 @@ fn arm_main_target_raw(file: &object::File, entry: u64) -> Option<u64> {
 /// `main` GOT pointer's Thumb LSB (a stripped binary has no `$t`/FUNC-LSB symbol
 /// for `arm_markers`). Emits `TMode=1` at the discovered `main`'s even VMA when
 /// its pointer had bit 0 set (a Thumb function). Empty on every non-ARM arch and
-/// when `main` is A32 (the default `TMode=0` already decodes it).
-fn thumb_entry_paints(file: &object::File) -> Vec<ContextPaint> {
+/// when `main` is A32 (the default `TMode=0` already decodes it). Read by the
+/// commit through `EntryDiscoveryPass` and by the Listing walk's `ContextPainter`.
+pub(crate) fn thumb_entry_paints(file: &object::File) -> Vec<ContextPaint> {
     let mut out = Vec::new();
     if file.architecture() != object::Architecture::Arm {
         return out;
@@ -3193,6 +3247,95 @@ mod tests {
         assert_eq!(rel.get(&0x10ff8).copied(), Some(0x4d9), "RELATIVE @0x10ff8 → main|1");
         let main = libc_start_main_target(&file, file.entry());
         assert_eq!(main, Some(0x4d8), "arm idiom should recover main at 0x4d8 (LSB masked)");
+    }
+
+    /// A minimal big-endian PPC32 `ET_EXEC`: `.text` at 0x1000_0100 holding
+    /// `text` and `.rodata` at 0x1000_1000 holding `rodata`.
+    fn build_ppc32_exec(text: &[u8], rodata: &[u8]) -> Vec<u8> {
+        use object::elf::*;
+        use object::write::elf::{FileHeader, SectionHeader, Writer};
+        let mut buf = Vec::new();
+        let mut w = Writer::new(object::Endianness::Big, false, &mut buf);
+        w.reserve_file_header();
+        w.reserve_null_section_index();
+        let text_name = w.add_section_name(b".text");
+        let rodata_name = w.add_section_name(b".rodata");
+        w.reserve_section_index();
+        w.reserve_section_index();
+        w.reserve_shstrtab_section_index();
+        let text_off = w.reserve(text.len(), 16);
+        let rodata_off = w.reserve(rodata.len(), 16);
+        w.reserve_shstrtab();
+        w.reserve_section_headers();
+        w.write_file_header(&FileHeader {
+            os_abi: ELFOSABI_NONE,
+            abi_version: 0,
+            e_type: ET_EXEC,
+            e_machine: EM_PPC,
+            e_entry: 0x1000_0100,
+            e_flags: 0,
+        })
+        .expect("file header");
+        w.write_align(16);
+        w.write(text);
+        w.write_align(16);
+        w.write(rodata);
+        w.write_shstrtab();
+        w.write_null_section_header();
+        let progbits = |name, flags: u32, sh_addr, sh_offset: usize, sh_size: usize| SectionHeader {
+            name: Some(name),
+            sh_type: SHT_PROGBITS,
+            sh_flags: (SHF_ALLOC | flags) as u64,
+            sh_addr,
+            sh_offset: sh_offset as u64,
+            sh_size: sh_size as u64,
+            sh_link: 0,
+            sh_info: 0,
+            sh_addralign: 16,
+            sh_entsize: 0,
+        };
+        w.write_section_header(&progbits(text_name, SHF_EXECINSTR, 0x1000_0100, text_off, text.len()));
+        w.write_section_header(&progbits(rodata_name, 0, 0x1000_1000, rodata_off, rodata.len()));
+        w.write_shstrtab_section_header();
+        buf
+    }
+
+    /// PPC32 glibc `start.S`: `_start` points `r8` at `start_addresses` with
+    /// `lis r8,0x1000; lwzu r13,0x1000(r8)` and the table's second word is `main`.
+    #[test]
+    fn libc_start_main_idiom_ppc32() {
+        let be = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+        let start = [
+            0x7c29_0b78, // mr r9,r1
+            0x5421_0036, // clrrwi r1,r1,4
+            0x3800_0000, // li r0,0
+            0x9421_fff0, // stwu r1,-16(r1)
+            0x7c08_03a6, // mtlr r0
+            0x9001_0000, // stw r0,0(r1)
+            0x3d00_1000, // lis r8,0x1000
+            0x85a8_1000, // lwzu r13,0x1000(r8)
+            0x4800_0000, // b __libc_start_main (unresolved here)
+            0x4e80_0020, // blr (the word main points at)
+        ];
+        let main = 0x1000_0100 + 4 * 9;
+        let table = [0x1001_8000, main as u32, 0x1000_0300, 0x1000_0400];
+        let bytes = build_ppc32_exec(&be(&start), &be(&table));
+        let file = object::File::parse(bytes.as_slice()).expect("hand-built ELF must parse");
+        assert_eq!(file.architecture(), object::Architecture::PowerPc);
+        assert_eq!(libc_start_main_target(&file, file.entry()), Some(main));
+        assert!(collect_entries(&file, bytes.as_slice()).contains(&main), "main reaches the entry union");
+
+        // A table word outside every executable section is refused.
+        let bogus = [0x1001_8000, 0x1001_1000, 0, 0];
+        let bytes = build_ppc32_exec(&be(&start), &be(&bogus));
+        let file = object::File::parse(bytes.as_slice()).expect("parse");
+        assert_eq!(libc_start_main_target(&file, file.entry()), None);
+
+        // A secure-plt `_start` reaches the table through the GOT, not `lis r8`.
+        let pic = [0x7c29_0b78, 0x4800_0005, 0x7fe8_02a6, 0x811f_0010, 0x81a8_0000, 0x4800_0000];
+        let bytes = build_ppc32_exec(&be(&pic), &be(&table));
+        let file = object::File::parse(bytes.as_slice()).expect("parse");
+        assert_eq!(libc_start_main_target(&file, file.entry()), None);
     }
 
     /// ARM Cortex-M vector-table harvest (oracle 6): the pure harvest loop over a

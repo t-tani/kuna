@@ -26,7 +26,10 @@
 //! only replace `sub_` placeholders.
 //!
 //! The signature files are named by `KUNA_FLIRT_SIGS` (`:`-separated files or
-//! directories).
+//! directories). A file whose header names another processor than the
+//! program's is left out with a note ([`LoadedSigs::notes`]): a MIPS library
+//! matches nothing on an ARM program, and the time its trie would take at
+//! every entry is better spent saying so.
 
 pub mod kuna_flirtpat;
 pub mod kuna_flirtsig;
@@ -64,7 +67,13 @@ impl AnalysisPass for FlirtPass {
     fn run(&self, ctx: &AnalysisCtx) -> AnalysisOutput {
         let mut out = AnalysisOutput::default();
         let Some(listing) = ctx.listing else { return out };
-        let sigs = load_sigs(ctx.file.format());
+        let loaded = load_sigs(ctx.file.format(), ctx.file.architecture());
+        let about = ctx.image_path.map(|p| p.display().to_string()).unwrap_or_default();
+        for note in &loaded.notes {
+            kuna_base::notes::say_once(&about, note);
+        }
+        out.notes = loaded.notes;
+        let sigs = loaded.signatures;
         if sigs.is_empty() {
             return out;
         }
@@ -83,16 +92,26 @@ impl AnalysisPass for FlirtPass {
     }
 }
 
+/// The signature files a load named ([`load_sigs`]): the ones that apply, and
+/// a note for each one left out because its processor is not the program's.
+#[derive(Default)]
+pub struct LoadedSigs {
+    pub signatures: Vec<Signature>,
+    pub notes: Vec<String>,
+}
+
 /// Parse the signature files the load names (`LoadOptions::flirt_sigs`, else
 /// `KUNA_FLIRT_SIGS`: files, or directories
-/// whose `*.sig` files are all taken) that apply to a binary of `format`:
-/// startup signatures and those whose header excludes the file type are left
-/// out. Unreadable or malformed files are skipped.
-pub fn load_sigs(format: object::BinaryFormat) -> Vec<Signature> {
+/// whose `*.sig` files are all taken) that apply to a binary of `format` on
+/// `architecture`: startup signatures and those whose header excludes the
+/// file type are left out; one whose header names another processor is left
+/// out with a note. Unreadable or malformed files are skipped.
+pub fn load_sigs(format: object::BinaryFormat, architecture: object::Architecture) -> LoadedSigs {
     use kuna_decomp::kuna_loadoptions::{env, scoped};
+    let mut loaded = LoadedSigs::default();
     let list = scoped(|o| o.flirt_sigs.clone()).unwrap_or_else(env::flirt_sigs);
     if list.is_empty() {
-        return Vec::new();
+        return loaded;
     }
     let ft = match format {
         object::BinaryFormat::Elf => Some(18),
@@ -101,6 +120,7 @@ pub fn load_sigs(format: object::BinaryFormat) -> Vec<Signature> {
         object::BinaryFormat::MachO => Some(25),
         _ => None,
     };
+    let processor = kuna_flirtsig::processor_id(architecture);
     let mut paths: Vec<std::path::PathBuf> = Vec::new();
     for p in list {
         match std::fs::read_dir(&p) {
@@ -116,12 +136,33 @@ pub fn load_sigs(format: object::BinaryFormat) -> Vec<Signature> {
             Err(_) => paths.push(p),
         }
     }
-    paths
-        .iter()
-        .filter_map(|p| std::fs::read(p).ok())
-        .filter(|d| applies_to(d, ft))
-        .filter_map(|d| Signature::parse(&d).ok())
-        .collect()
+    for path in &paths {
+        let Ok(data) = std::fs::read(path) else { continue };
+        if !applies_to(&data, ft) {
+            continue;
+        }
+        if let Some(foreign) = foreign_processor(&data, processor) {
+            loaded.notes.push(format!(
+                "[kuna flirt] {}: built for {}, not tried on this {} program",
+                path.display(),
+                kuna_flirtsig::processor_name(foreign),
+                processor.map(kuna_flirtsig::processor_name).unwrap_or_default(),
+            ));
+            continue;
+        }
+        if let Ok(sig) = Signature::parse(&data) {
+            loaded.signatures.push(sig);
+        }
+    }
+    loaded
+}
+
+/// The processor id a `.sig` header (one [`applies_to`] accepted) carries
+/// when it is not `processor`; `None` when they agree or the program's
+/// architecture has no signature processor id to compare against.
+pub fn foreign_processor(data: &[u8], processor: Option<u8>) -> Option<u8> {
+    let want = processor?;
+    data.get(7).copied().filter(|&have| have != want)
 }
 
 /// Whether a `.sig` file's header admits a binary of IDA file type `ft`
