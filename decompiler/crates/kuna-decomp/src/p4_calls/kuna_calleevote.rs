@@ -18,7 +18,10 @@
 //! cross-reference walk finds, and a function whose address is taken in code
 //! or stored in the image has callers nobody can list and states nothing. The
 //! walk reads one instruction at a time, which sees every address taken in
-//! code only on x86-64, so on any other architecture nothing is stated.
+//! code only on x86-64, so on any other architecture nothing is stated — unless
+//! the driver lists the callers itself: a driver with a walk that resolves the
+//! piecewise address forms fills [`Ledger::closed`] before the batch and
+//! [`seed`] hands it to every function (fwre-decomp's `load::closed`).
 //!
 //! The same closed caller set lets `structsynth` read a lone field: a pointer
 //! parameter that the function reads at exactly one constant offset other than

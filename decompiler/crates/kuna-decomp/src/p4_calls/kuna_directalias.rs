@@ -16,6 +16,22 @@
 //! `STORE`s, touches exactly `[offset, offset + size)`. Such a pointer aliases a
 //! trial only when those bytes overlap it; every other pointer keeps the
 //! upstream boundary. Always on.
+//!
+//! One more pointer keeps nothing: the boundary is flow-insensitive, and a
+//! VLA or an `alloca` (`sub esp, eax`) forms a pointer at a run-time offset
+//! from the frame, which puts every local above it — so every argument slot
+//! of every call in the function, the ones made before the reservation
+//! included, was dropped as aliased (`sub_804a68d()` for
+//! `sub_804a68d(cl, 405, "Method Not Allowed")`, 16 calls in one function).
+//! In such a function (one call sits at an unknown stack offset) a slot
+//! written in the call's own block, after the previous call, with no store
+//! through such a pointer between the write and the call, is a push for that
+//! call ([`pushed_for`]): nothing read it in between, and the
+//! callee is what it was written for. The write a pointer could read back
+//! afterwards is the one exposure, the same one every push carries where the
+//! boundary does not reach. A stack convention's relation
+//! (`kuna_dynstackargs::stack_convention`): under a register convention the
+//! outgoing area is small and upstream's alias verdict stands.
 
 use crate::context::{OpId, VarnodeId};
 use crate::funcdata::Funcdata;
@@ -52,6 +68,49 @@ pub fn refresh_rewritten(data: &Funcdata, aliascheck: &mut AliasChecker, op: OpI
     let after = call_inputs(data, op);
     for &vn in before.iter().filter(|v| !after.contains(v)).chain(after.iter().filter(|v| !before.contains(v))) {
         refresh(data, aliascheck, vn);
+    }
+}
+
+/// How many blocks back [`pushed_for`] looks, through sole predecessors.
+const MAX_BLOCKS: usize = 4;
+
+/// Was the stack slot `vn` (a call input trial) written for the call `call`:
+/// in its block or the sole predecessors above it, after the previous call,
+/// with no store through a pointer of unknown stack offset in between? Only
+/// in a function whose stack is runtime-sized somewhere (a call at an unknown
+/// stack offset): there the alias is the boundary's flow-insensitive answer
+/// to a pointer it cannot place. Where every offset is known, an alias is a
+/// fixed address the function took (`lea ecx,[esp]` of a local object whose
+/// fields are stored just before an unrelated call), and upstream's verdict
+/// stands.
+pub fn pushed_for(data: &Funcdata, call: OpId, vn: VarnodeId) -> bool {
+    if !(0..data.num_calls()).any(|i| data.get_call_specs(i).get_spacebase_offset() == crate::fspec::OFFSET_UNKNOWN) {
+        return false;
+    }
+    let Some(def) = data.vbank().get(vn).and_then(|v| v.get_def()) else { return false };
+    let Some(mut block) = data.obank().get(call).and_then(|o| o.get_parent()) else { return false };
+    let mut cur = data.op_previous_op(call);
+    let mut blocks = 1;
+    loop {
+        let Some(o) = cur else {
+            if blocks >= MAX_BLOCKS || data.bblocks_ref().block(block).size_in() != 1 {
+                return false;
+            }
+            block = data.bblocks_ref().block(block).get_in(0);
+            blocks += 1;
+            cur = data.bb_op_tail(block);
+            continue;
+        };
+        if o == def {
+            return true;
+        }
+        let Some(op) = data.obank().get(o) else { return false };
+        match op.code() {
+            OpCode::CPUI_CALL | OpCode::CPUI_CALLIND => return false,
+            OpCode::CPUI_STORE if !op.get_in(1).is_some_and(|p| fixed_offset(data, p)) => return false,
+            _ => {}
+        }
+        cur = data.op_previous_op(o);
     }
 }
 

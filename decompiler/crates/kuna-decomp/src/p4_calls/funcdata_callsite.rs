@@ -57,6 +57,19 @@ pub struct PendingCallFixup {
     pub read_arg: Option<crate::p4_calls::kuna_calleereadarg::PendingReadArg>,
 }
 
+/// (kuna) Is the stack-trial trace on (`KUNA_STACKTRIAL_TRACE=1`)? One line
+/// per stack trial with the verdict and the test that gave it.
+fn stacktrial_trace() -> bool {
+    std::env::var("KUNA_STACKTRIAL_TRACE").is_ok_and(|v| v != "0" && !v.is_empty())
+}
+
+fn note_trial(data: &Funcdata, op: OpId, start: i64, verdict: &str) {
+    if stacktrial_trace() {
+        let at = data.obank().get(op).map(|o| o.get_addr().get_offset()).unwrap_or(0);
+        eprintln!("[stacktrial] call {at:#x} slot {start:#x}: {verdict}");
+    }
+}
+
 /// C++ `FuncCallSpecs::checkInputTrialUse` (`fspec.cc:5592`).
 ///
 /// Run through each input trial and decide whether it is \e active (a write
@@ -112,6 +125,9 @@ pub fn check_input_trial_use(
     let counted =
         crate::p4_calls::kuna_varargretreg::counted_float_arguments(data, data.get_call_specs(idx));
     let format_arguments = crate::p4_calls::kuna_varargformat::arguments(data, data.get_call_specs(idx));
+    // (kuna) The stack rules below read a stack convention's relation; decided
+    // once per call, not per trial (the model is asked for a storage).
+    let stack_convention = crate::p4_calls::kuna_dynstackargs::stack_convention(data);
     let num_trials = data.get_call_specs_mut(idx).get_active_input().get_num_trials();
     for i in 0..num_trials {
         if crate::decompile_drive::deadline_passed_in("action activeparam") {
@@ -151,13 +167,15 @@ pub fn check_input_trial_use(
             && arg_bound.is_some_and(|bound| trial_start >= bound)
             && !crate::p4_calls::kuna_calleestackargs::contested(data, idx, vn, held)
         {
+            note_trial(data, op, trial_start, "no-use: past the callee's stack-argument bound");
             data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_no_use();
         } else if is_spacebase {
             // hasLocalAlias(vn): build the alias info lazily on first use.
             let has_alias = !read_end.is_some_and(|end| trial_end <= end) && {
                 let mut access = data.alias_gather_access();
                 aliascheck.has_local_alias(Some((vn_space.clone(), vn_offset)), &mut access)
-            } && crate::p4_calls::kuna_directalias::aliases(data, aliascheck, vn_offset, vn_size);
+            } && crate::p4_calls::kuna_directalias::aliases(data, aliascheck, vn_offset, vn_size)
+                && !(stack_convention && crate::p4_calls::kuna_directalias::pushed_for(data, op, vn));
             // C++ keeps these two no-use conditions as separate branches
             // (fspec.cc:5616-5619): a stack alias, OR a stack location outside the
             // CALLER's local range, both mean "not a parameter".  The range test is
@@ -165,12 +183,14 @@ pub fn check_input_trial_use(
             // callee-relative one (kuna, [`crate::p4_calls::kuna_callsitestackargs`]).
             #[allow(clippy::if_same_then_else)]
             if has_alias {
+                note_trial(data, op, trial_start, "no-use: the slot has a local alias");
                 data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_no_use();
             } else if crate::p4_calls::kuna_callsitestackargs::outside_caller_local_range(
                 data.get_func_proto().get_local_range(),
                 &vn_space,
                 vn_offset,
             ) {
+                note_trial(data, op, trial_start, "no-use: outside the caller's local range");
                 data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_no_use();
             } else if callee_pop {
                 let off = data.get_call_specs_mut(idx).get_active_input().get_trial(i).get_address().get_offset();
@@ -201,9 +221,20 @@ pub fn check_input_trial_use(
                         data.get_call_specs(idx).active_input().get_trial(i).clone();
                     let only = data.ancestor_op_use(maxancestor, vn, op, &mut trial, 0, 0);
                     *data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i) = trial;
-                    if only {
+                    if only && stack_convention && !crate::p4_calls::kuna_freshstackarg::fresh_for(data, op, vn) {
+                        // (kuna `freshstackarg`) The write reaches the call
+                        // unread, but an earlier call took the slot as its own
+                        // argument: a stale push, not this call's. Decided where
+                        // upstream would have made it active, so a value the
+                        // function also uses (an object's field, read through
+                        // the pointer it passes) stays the inactive trial it was.
+                        note_trial(data, op, trial_start, "no-use: written before an earlier call");
+                        data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_no_use();
+                    } else if only {
+                        note_trial(data, op, trial_start, "active");
                         data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_active();
                     } else {
+                        note_trial(data, op, trial_start, "inactive: the value is also used elsewhere");
                         data.get_call_specs_mut(idx)
                             .get_active_input()
                             .get_trial_mut(i)
@@ -212,6 +243,7 @@ pub fn check_input_trial_use(
                     crate::p4_calls::kuna_stackpadarg::narrow_pad_upper(data, idx, i);
                 } else {
                     // Stackvar for unrealistic ancestor is definitely not a parameter
+                    note_trial(data, op, trial_start, "no-use: unrealistic ancestor");
                     data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_no_use();
                 }
             }

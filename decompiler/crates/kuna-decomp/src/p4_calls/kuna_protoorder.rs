@@ -27,7 +27,7 @@ use crate::context::{OpId, VarnodeId};
 use crate::dtype::{type_metatype, Datatype};
 use crate::funcdata::Funcdata;
 use crate::infra::architecture::Architecture;
-use crate::p4_calls::fspec::{FuncCallSpecs, FuncProto, PrototypePieces};
+use crate::p4_calls::fspec::{FuncCallSpecs, FuncProto, ProtoModel, PrototypePieces};
 
 /// What a recovered prototype is allowed to say about a call site.
 ///
@@ -1574,6 +1574,16 @@ pub fn recovered_pieces(
 pub fn model_storage(pieces: &PrototypePieces, arch: &Architecture) -> Option<Vec<(Address, int4)>> {
     let dfp = crate::kuna_typedcallabi::undeclared_model_for(arch, pieces)
         .or_else(|| arch.default_fp().cloned())?;
+    model_storage_under(pieces, &dfp, arch)
+}
+
+/// [`model_storage`] under a named convention rather than the default one.
+pub fn model_storage_under(
+    pieces: &PrototypePieces,
+    dfp: &Rc<ProtoModel>,
+    arch: &Architecture,
+) -> Option<Vec<(Address, int4)>> {
+    let dfp = Rc::clone(dfp);
     let void_ty = arch.types().get_type_void().ok()?;
     let mut fp = FuncProto::new();
     let types_only = PrototypePieces {
@@ -1629,6 +1639,16 @@ fn next_slot_storage(pieces: &PrototypePieces, arch: &Architecture) -> Option<(A
     probe.innames.push("next".to_string());
     probe.first_var_arg_slot = -1;
     model_storage(&probe, arch)?.pop()
+}
+
+/// [`next_slot_storage`] under a named convention.
+fn next_slot_storage_under(pieces: &PrototypePieces, model: &Rc<ProtoModel>, arch: &Architecture) -> Option<(Address, int4)> {
+    let ptr = arch.types().get_base(arch.types().get_size_of_pointer(), type_metatype::TYPE_UINT).ok()?;
+    let mut probe = pieces.clone();
+    probe.intypes.push(ptr);
+    probe.innames.push("next".to_string());
+    probe.first_var_arg_slot = -1;
+    model_storage_under(&probe, model, arch)?.pop()
 }
 
 /// Drop the trailing parameters the callee's own body does not prove it
@@ -1789,6 +1809,40 @@ pub fn park_recovered(
         return Err(Decline::Declared);
     }
     let (mut pieces, mut storage) = recovered_pieces(proto, name)?;
+    if let Some(model) = regparm_model(arch, &pieces, &storage) {
+        // The callee's whole recovered list, closed, under the convention its
+        // storage spells; the lock-mode guards that still apply (a trailing
+        // parameter the body never reads, a register the body reads past the
+        // list) are applied under that convention.
+        let mut trimmed = 0usize;
+        if let Some(facts) = entry_facts(arch, entry) {
+            // The list is closed below, so only a trailing REGISTER the body
+            // never reads is trimmed: the entry walk cannot see a stack read,
+            // and a stack parameter the callee recovered is one it loads.
+            if facts.is_complete() {
+                while let Some((addr, size)) = storage.last().cloned() {
+                    if !crate::kuna_calleearitybody::is_register(&addr) || facts.proves_input(&addr, size) {
+                        break;
+                    }
+                    storage.pop();
+                    pieces.intypes.pop();
+                    pieces.innames.pop();
+                    trimmed += 1;
+                }
+            }
+            let next = next_slot_storage_under(&pieces, &model, arch);
+            if under_recovered(next, &facts) {
+                return Err(Decline::UnderRecovered);
+            }
+        }
+        if pieces.intypes.is_empty() && pieces.outtype.is_none() {
+            return Err(Decline::VoidVoid);
+        }
+        pieces.first_var_arg_slot = -1;
+        arch.set_function_prototype_model_at(entry, Rc::clone(&model));
+        arch.set_function_prototype_pieces_at(entry, pieces.clone());
+        return Ok(Recovered { pieces, trimmed });
+    }
     if mode.states_types_only() {
         let arity_sound = arch.pass_through && arity_claim_sound(arch, entry, &pieces, &storage);
         let output = if arch.pass_through { recovered_output(proto, data) } else { None };
@@ -1835,6 +1889,40 @@ pub fn park_recovered(
     Ok(Recovered { pieces, trimmed })
 }
 
+/// (kuna) GCC's `-mregparm=3` on i386 (OpenWrt's x86 targets, the Linux
+/// kernel): the first three integer arguments travel in `eax`, `edx`, `ecx`,
+/// in that order, the rest on the stack. Nothing in the image says so — the
+/// default model stays `__cdecl` — and a caller's own recovery can never pass
+/// a register it has no slot for; the `types` channel has no storage to match
+/// them against either. So every call to such a callee renders with its
+/// register arguments missing, and the caller's own register parameters,
+/// forwarded to nothing, die with them. The callee's own recovery sees them:
+/// its inputs are exactly where `__regparm3` (the x86 gcc cspec names it)
+/// puts those types. When they are — a 32-bit image, a `__cdecl` /
+/// `__stdcall` default, at least one leading register parameter, every
+/// parameter where `__regparm3` would put it — that model is the callee's,
+/// and [`park_recovered`] parks the recovered list under it, closed, in every
+/// mode: the one arity claim the `types` channel makes, because the evidence
+/// is the callee's own body and the alternative is no argument at all.
+fn regparm_model(arch: &Architecture, pieces: &PrototypePieces, storage: &[(Address, int4)]) -> Option<Rc<ProtoModel>> {
+    if arch.types().get_size_of_pointer() != 4 || storage.is_empty() {
+        return None;
+    }
+    if !matches!(arch.default_fp()?.get_name(), "__cdecl" | "__stdcall") {
+        return None;
+    }
+    let model = Rc::clone(arch.get_model("__regparm3")?);
+    let lookup = arch.manage().register_lookup()?;
+    let eax = lookup.probe_register("EAX").filter(|reg| reg.size == 4)?;
+    let eax = (Address::new(eax.space.clone()?, eax.offset), eax.size as int4);
+    if storage[0] != eax {
+        return None;
+    }
+    (model_storage_under(pieces, &model, arch)? == storage).then_some(model)
+}
+
+/// (kuna `callbacktype`) Does the body of `entry` read the argument register
+/// ONE PAST a declared parameter list before writing it?
 /// (kuna `callbacktype`) Does the body of `entry` read the argument register
 /// ONE PAST a declared parameter list before writing it?
 ///

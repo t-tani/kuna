@@ -1562,6 +1562,10 @@ impl Action for ActionActiveParam {
         crate::p4_calls::kuna_calleereadarg::extend_pending(data, &pending_read);
         // (kuna) `passthrough`: last of all, so it only ever adds to a final list.
         crate::p4_calls::kuna_passthrough::extend_pending(data, &pending_pass);
+        // (kuna) `dynstackargs`: a call the runtime-sized stack reaches has no
+        // placeable stack trial; its pushes are read relative to the call once
+        // every list is final.  See [`crate::p4_calls::kuna_dynstackargs`].
+        self.base.count += crate::p4_calls::kuna_dynstackargs::apply(data);
         // (kuna) The MSVC frame cookie and the frame slots above it leave every
         // call once no call scores trials any more.
         if finalized {

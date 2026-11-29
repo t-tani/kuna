@@ -55,6 +55,8 @@ pub mod kuna_mixedtailret; // (kuna) a value returned beside a claimed tail-call
 pub mod kuna_cachereturn; // (kuna) a return register holding one memory cell's value on every path is the return value
 pub mod kuna_varargtail; // (kuna) a recovered parameter that only feeds a variadic tail is not one a caller may gain
 pub mod kuna_calleearity; // (kuna) one callee, one argument list across its call sites
+pub mod kuna_dynstackargs; // (kuna) the stack arguments of a call a runtime-sized stack reaches
+pub mod kuna_freshstackarg; // (kuna) a stack slot written before an intervening call is not this call's argument
 pub mod kuna_calleearityfwd; // (kuna) reconcile against a sibling call that finalizes later
 pub mod kuna_calleearitybody; // (kuna) recover a lone call's argument list from the callee's own body
 pub mod kuna_calleearitycut; // (kuna) accept that run when the callee decode is cut before a dead boundary

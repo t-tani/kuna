@@ -472,6 +472,11 @@ fn read_reloc_table(
 /// needs when the section table is gone: a `-z now` musl link calls its
 /// imports through `GLOB_DAT` slots with no PLT at all (`call *slot`), and
 /// a sectionless image hands `object` no relocation section to read.
+///
+/// The slot is the import's address only when the relocation's addend is
+/// zero: a `RELA` entry's `r_addend`, a `REL` entry's word in the file.
+/// `sym + 8` (a word pointing into an imported object) is not the import,
+/// and naming it so would read `*slot` as the import itself.
 pub(crate) fn undefined_slots_of_type(bytes: &[u8], r_type: u32) -> Vec<(u64, Vec<u8>)> {
     let Some(img) = Image::parse(bytes) else { return Vec::new() };
     let Some(tags) = dynamic_tags(bytes) else { return Vec::new() };
@@ -504,6 +509,14 @@ pub(crate) fn undefined_slots_of_type(bytes: &[u8], r_type: u32) -> Vec<(u64, Ve
             };
             let (sym, kind) = if img.is64 { (r_info >> 32, (r_info & 0xffff_ffff) as u32) } else { (r_info >> 8, (r_info & 0xff) as u32) };
             if kind != r_type || sym == 0 || !seen.insert(r_offset) {
+                continue;
+            }
+            let addend = if rela {
+                img.wordat(off + if img.is64 { 16 } else { 8 })
+            } else {
+                img.off_of(r_offset).and_then(|slot| img.wordat(slot))
+            };
+            if addend != Some(0) {
                 continue;
             }
             let Some(st_off) = sym.checked_mul(syment).and_then(|d| symtab.checked_add(d)).and_then(|v| img.off_of(v)) else {

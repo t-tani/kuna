@@ -1,0 +1,43 @@
+{
+  "schema": "re-probe/1",
+  "probe_id": "a-71d96b4ab0dd",
+  "kind": "cli",
+  "cmd": [
+    "{{KUNA}}",
+    "decompile-all",
+    "{{BIN}}"
+  ],
+  "cwd": "{{WORK}}",
+  "env": {
+    "SLEIGHHOME": "{{SPECS}}"
+  },
+  "stdin": null,
+  "timeout_s": 120,
+  "repeat": 1,
+  "target": {
+    "binary_rel": "decompiler/crates/kuna-analysis/tests/fixtures/vlastackargs_i386",
+    "binary_sha256": "5ab3d7dac5575e07417612eb9b00387119626a8834f03294168cd1ad4141fc57",
+    "binary_size": 4884,
+    "binary_source": "in-repo",
+    "in_repo_path": "decompiler/crates/kuna-analysis/tests/fixtures/vlastackargs_i386",
+    "selector": "f",
+    "selector_kind": "name"
+  },
+  "expect": {
+    "exit_code": {
+      "eq": 0
+    },
+    "stdout_matches": [
+      " g\\(1,2,3\\)",
+      " h\\(.+,a0\\)",
+      " k\\(7\\)",
+      " g\\([^,)]+,5,6\\)"
+    ],
+    "stdout_absent": [
+      " h\\(\\)",
+      " k\\(\\)",
+      " g\\(\\)"
+    ]
+  },
+  "notes": "i386 __cdecl with a VLA (`char buf[n + 1]`: `sub esp, eax`): every call after it is entered at a stack pointer the frame cannot place, so no stack trial exists and `h`, `k`, `g` rendered with no arguments. `kuna_dynstackargs` reads the pushes relative to the call instead: `h(buf, n)`, `k(7)`, `g(n, 5, 6)`. `g(1,2,3)` before the VLA is the placeable control."
+}

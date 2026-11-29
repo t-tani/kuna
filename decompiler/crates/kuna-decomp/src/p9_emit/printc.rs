@@ -11338,12 +11338,16 @@ impl PrintC {
                 if !v.is_synthetic_literal() && off != 0 && !crate::kuna_elemptr::reaches_element_pointer(fd, vn) {
                     if let Some(sub) = ct.get_ptr_to() {
                         // (kuna `cfstrings`) An entry reads as its string whatever its type,
-                        // and so does a literal (kuna `cstringconst`).
+                        // and so does a literal (kuna `cstringconst`); a pointer to a
+                        // one-byte unknown reads as the `char *` it is spelled as
+                        // (`byte_unknown_as_char`).
                         let sub = if sub.is_char_print() {
                             Some(sub)
                         } else {
+                            strconst_trace(|| format!("{off:#x}: pointee {} is not a character type", sub.get_name()));
                             cfstring_char(arch, off)
                                 .or_else(|| crate::kuna_cstringconst::literal_char(arch, off, ct.get_size()))
+                                .or_else(|| byte_unknown_as_char(arch, &sub))
                         };
                         if let Some(sub) = sub {
                             // point = op->getAddr() (the using op's address; used only
@@ -12878,18 +12882,24 @@ impl PrintC {
         let stringaddr =
             match arch.resolve_constant(&spc, val, ptr_size, point, &mut full_encoding) {
                 Ok(a) => a,
-                Err(_) => return false,
+                Err(_) => {
+                    strconst_trace(|| format!("{val:#x}: resolves to no address"));
+                    return false;
+                }
             };
         if stringaddr.is_invalid() {
+            strconst_trace(|| format!("{val:#x}: resolves to no address"));
             return false;
         }
         // Check that the string location is readonly (the global-scope query).
         if !arch.is_global_read_only(&stringaddr, 1) {
+            strconst_trace(|| format!("{val:#x}: not read-only"));
             return false;
         }
         let mut s = String::new();
         let mut chars_emitted: int4 = 0;
         if !self.print_character_constant(arch, &mut s, &stringaddr, subct, &mut chars_emitted) {
+            strconst_trace(|| format!("{val:#x}: no string data"));
             return false;
         }
         // (kuna `elemptr`) `indexed` is `Some(bound)` for the base of an access
@@ -13992,6 +14002,17 @@ fn kuna_global_data_name(style: crate::database::KunaNameStyle, off: u64) -> Str
     format!("dat_{off:x}")
 }
 
+/// (kuna) `KUNA_STRCONST_TRACE=1`: why a `char *` constant did not print as the
+/// literal at its address.
+fn strconst_trace(msg: impl FnOnce() -> String) {
+    use std::sync::LazyLock;
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("KUNA_STRCONST_TRACE").is_some_and(|v| v != "0"));
+    if *ON {
+        eprintln!("[strconst] {}", msg());
+    }
+}
+
 /// The varnode a dereferenced `PTRSUB` reads (the `LOAD` output) or writes
 /// (the `STORE` input), and whether it is written.
 fn ptrsub_value_access(fd: &Funcdata, op: OpId, value: bool) -> Option<(VarnodeId, bool)> {
@@ -14010,6 +14031,21 @@ fn ptrsub_value_access(fd: &Funcdata, op: OpId, value: bool) -> Option<(VarnodeI
 /// read with, when `val` is the address of one.
 fn cfstring_char(arch: &Architecture, val: uintb) -> Option<std::rc::Rc<crate::dtype::Datatype>> {
     if !arch.cfstring_entries.contains(&val) {
+        return None;
+    }
+    arch.types().get_type_char(1).ok()
+}
+
+/// (kuna `realtypes`) The character type a pointer to a one-byte `TYPE_UNKNOWN`
+/// reads as when the printer spells it `char *`. A callee that reads a byte
+/// through a parameter recovers `undefined1 *` for it, prints it `char *`, and
+/// parks it so for its callers (`protoorder`); a constant at such a call site
+/// is then a `char *` pointing at text as far as the reader can tell, and the
+/// literal route still proves the bytes are read-only and NUL-terminated.
+/// Before: `client_log(a0,a1,&dat_804a000,v1)` for a two-character literal no
+/// `char[N]` symbol covers.
+fn byte_unknown_as_char(arch: &Architecture, sub: &std::rc::Rc<crate::dtype::Datatype>) -> Option<std::rc::Rc<crate::dtype::Datatype>> {
+    if !arch.realtypes || sub.get_metatype() != type_metatype::TYPE_UNKNOWN || sub.get_size() != 1 {
         return None;
     }
     arch.types().get_type_char(1).ok()

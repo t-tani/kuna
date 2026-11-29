@@ -773,22 +773,22 @@ fn a_record_read_only_past_its_start_needs_the_headless_rule() {
     e.record(0x30, 4, None);
     e.record(0xac, 4, None);
     e.record(0xb9, 1, None);
-    assert!(!accepts_record(&fd, &voidp, &e, true, false), "no access at offset 0");
-    assert!(accepts_record(&fd, &voidp, &e, true, true));
+    assert!(!accepts_record(&fd, &voidp, &e, true, false, false), "no access at offset 0");
+    assert!(accepts_record(&fd, &voidp, &e, true, true, false));
 
     let mut indexed = e.clone();
     indexed.dynamic_offset = true;
-    assert!(!accepts_record(&fd, &voidp, &indexed, true, true));
+    assert!(!accepts_record(&fd, &voidp, &indexed, true, true, false));
 
     let mut run = Evidence::default();
     for off in [8, 0x10, 0x18] {
         run.record(off, 8, None);
     }
-    assert!(!accepts_record(&fd, &voidp, &run, true, true), "a uniform run is an array");
+    assert!(!accepts_record(&fd, &voidp, &run, true, true, false), "a uniform run is an array");
 
     let mut one = Evidence::default();
     one.record(0x3c, 1, None);
-    assert!(!accepts_record(&fd, &voidp, &one, true, true), "one narrow field is no record");
+    assert!(!accepts_record(&fd, &voidp, &one, true, true, false), "one narrow field is no record");
 }
 
 #[test]
@@ -812,4 +812,53 @@ fn bases_ask_in_the_order_their_varnodes_were_created() {
         [(older, Evidence::default()), (newer, Evidence::default())].into_iter().collect();
     let order: Vec<VarnodeId> = by_creation(&data, &raw).into_iter().map(|(vn, _)| *vn).collect();
     assert_eq!(order, vec![older, newer]);
+}
+
+/// A base already typed with a record this pass minted grows it from the
+/// accesses this function makes past its claims -- the union is the record's
+/// claims plus the function's -- and a base whose every access lands on a claim
+/// grows nothing, as does one typed with anything else.
+#[test]
+fn a_minted_record_a_base_points_at_grows_from_the_accesses_past_its_claims() {
+    use crate::context::ArchContext;
+    use kuna_base::address::Address;
+    use kuna_base::space::{spacetype, AddrSpace, AddrSpaceManager, ConstantSpace, UniqueSpace};
+
+    let mut manage = AddrSpaceManager::new();
+    manage.insert_space(Rc::new(ConstantSpace::new())).unwrap();
+    manage.insert_space(Rc::new(UniqueSpace::new(1, 0, false))).unwrap();
+    let ram = Rc::new(AddrSpace::new(spacetype::IPTR_PROCESSOR, "ram", false, 8, 1, 2, 0, 1, 1));
+    manage.insert_space(Rc::clone(&ram)).unwrap();
+    let mut data = Funcdata::new("f", "f", Rc::new(ArchContext::new(manage)), Address::new(Rc::clone(&ram), 0x1000), 0x10000000, 0).unwrap();
+    let base = data.new_varnode(8, &Address::new(Rc::clone(&ram), 0x2000), None);
+    let base = data.set_input_varnode(base).unwrap();
+
+    let f = core_factory();
+    let int4 = f.get_base(4, type_metatype::TYPE_INT).unwrap();
+    let filler = f.get_type_array(0x1dc, f.get_base(1, type_metatype::TYPE_UNKNOWN).unwrap()).unwrap();
+    let fields = vec![
+        TypeField::new(0, 0, "field_0x0", filler),
+        TypeField::new(1, 0x1dc, "field_0x1dc", Rc::clone(&int4)),
+    ];
+    let st = ledger::lookup_or_mint(&f, fields, 0x1e0, &[], &[], OFF).unwrap();
+    let ptr = f.get_type_pointer(8, st, 1).unwrap();
+    assert!(data.vn_update_type_locked(base, ptr, true, false));
+
+    let mut e = Evidence::default();
+    e.record(0x10, 4, None);
+    e.record(0x198, 4, None);
+    let grown = grown_from_pointee(&mut data, base, &e).expect("accesses past the record's claims grow it");
+    assert_eq!(grown.slots.keys().copied().collect::<Vec<_>>(), vec![0x10, 0x198, 0x1dc]);
+    assert_eq!(grown.slots[&0x1dc].width, 4);
+    assert!(grown.slots[&0x1dc].committed().is_some_and(|t| Rc::ptr_eq(t, &int4)), "the record's claim keeps its type");
+
+    let mut same = Evidence::default();
+    same.record(0x1dc, 4, None);
+    assert!(grown_from_pointee(&mut data, base, &same).is_none(), "every access lands on a claim");
+
+    let other = data.new_varnode(8, &Address::new(Rc::clone(&ram), 0x3000), None);
+    let other = data.set_input_varnode(other).unwrap();
+    let int_ptr = f.get_type_pointer(8, Rc::clone(&int4), 1).unwrap();
+    assert!(data.vn_update_type_locked(other, int_ptr, true, false));
+    assert!(grown_from_pointee(&mut data, other, &e).is_none(), "only a record this pass minted grows");
 }

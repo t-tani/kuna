@@ -3087,6 +3087,22 @@ impl Datatype {
         }
     }
 
+    /// (kuna `structsynth`) Is `member`, at `off` in `record`, the synthesis
+    /// pass's own filler: an `undefined1[N]` array named `field_0x<off>` in a
+    /// `struct_N`? The pass spells every byte it did not claim that way, so such
+    /// a member says nothing about what the bytes past it are.
+    fn is_synthesized_filler(record: &Datatype, off: int8, member: &Datatype) -> bool {
+        if !record.get_name().starts_with("struct_") || member.get_metatype() != type_metatype::TYPE_ARRAY {
+            return false;
+        }
+        let Some(elem) = member.get_array_base() else { return false };
+        elem.get_metatype() == type_metatype::TYPE_UNKNOWN
+            && elem.get_size() == 1
+            && (0..record.num_depend())
+                .filter_map(|i| record.get_field(i))
+                .any(|f| int8::from(f.offset) == off && f.name == format!("field_0x{off:x}"))
+    }
+
     /// Is this data-type suitable as input to a `CPUI_PTRSUB` op (C++
     /// `isPtrsubMatching`).
     ///
@@ -3175,11 +3191,24 @@ impl Datatype {
                         if new_off2 != 0 {
                             return Ok(false);
                         }
-                        // C++ nested-if; `&&` preserves short-circuit.
-                        if (extra < 0 || extra >= sub_type.get_size() as int8)
-                            && !Datatype::test_for_array_slack(&sub_type, extra)?
-                        {
-                            return Ok(false);
+                        if extra < 0 || extra >= sub_type.get_size() as int8 {
+                            // (kuna `structsynth`) The pass's own filler is not
+                            // array slack: an offset past an `undefined1
+                            // field_0x<K>[N]` that still lands inside the record
+                            // lands on another member, and the PTRSUB, undone, is
+                            // rebuilt there. A record grown from one a parameter
+                            // already pointed at (`grown_from_pointee`) otherwise
+                            // keeps spelling its new members through the old
+                            // filler: `*(uint4 *)&a0->field_0x0[0x198]`.
+                            if extra >= 0
+                                && new_off + extra < typesize
+                                && Datatype::is_synthesized_filler(ptrto, new_off, &sub_type)
+                            {
+                                return Ok(false);
+                            }
+                            if !Datatype::test_for_array_slack(&sub_type, extra)? {
+                                return Ok(false);
+                            }
                         }
                     }
                     None => {
@@ -8000,6 +8029,40 @@ mod tests {
         assert!(!p_st.is_ptrsub_matching(0, 4, 1).unwrap());
         // extra=0 lands inside field "a" (0 < 4), so the same struct matches.
         assert!(p_st.is_ptrsub_matching(0, 0, 1).unwrap());
+    }
+
+    /// (kuna `structsynth`) An offset past a declared array member is array
+    /// slack (upstream); past the synthesis pass's own filler it is another
+    /// member of the record, so the PTRSUB does not match and is rebuilt there.
+    /// Past the record's end the filler is slack like any array.
+    #[test]
+    fn synthesized_filler_is_not_array_slack_inside_the_record() {
+        let byte = Rc::new(Datatype::new_with_align(1, 1, type_metatype::TYPE_UNKNOWN));
+        let mut filler = Datatype::new_with_align(16, 1, type_metatype::TYPE_ARRAY);
+        filler.kind = DatatypeKind::Array { arrayof: byte, arraysize: 16 };
+        let mut word = Datatype::new_with_align(4, 4, type_metatype::TYPE_UINT);
+        word.align_size = 4;
+        let record = |name: &str, first: &str| {
+            let mut st = Datatype::new_with_align(0x14, 4, type_metatype::TYPE_STRUCT);
+            st.name = name.to_string();
+            st.kind = DatatypeKind::Struct {
+                field: vec![
+                    TypeField::new(0, 0, first, Rc::new(filler.clone())),
+                    TypeField::new(1, 0x10, "field_0x10", Rc::new(word.clone())),
+                ],
+                bitfield: vec![],
+            };
+            st.align_size = 4;
+            let mut p = Datatype::new_with_align(8, -1, type_metatype::TYPE_PTR);
+            p.kind = DatatypeKind::Pointer { ptrto: Rc::new(st), spaceid: None, truncate: None, wordsize: 1 };
+            p
+        };
+        let minted = record("struct_3", "field_0x0");
+        assert!(!minted.is_ptrsub_matching(0, 0x10, 1).unwrap(), "the filler is not slack inside the record");
+        assert!(minted.is_ptrsub_matching(0, 0x8, 1).unwrap(), "inside the filler it matches");
+        assert!(minted.is_ptrsub_matching(0, 0x20, 1).unwrap(), "past the record it is slack like any array");
+        let declared = record("client", "buf");
+        assert!(declared.is_ptrsub_matching(0, 0x10, 1).unwrap(), "a declared array keeps upstream's slack");
     }
 
     /// `is_primitive_whole` follows the C++ recursion (type.cc:505-518).

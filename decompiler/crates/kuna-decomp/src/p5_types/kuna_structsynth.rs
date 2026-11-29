@@ -44,6 +44,15 @@
 //! arithmetic, and a base that feeds a `MULTIEQUAL` at all declines -- an
 //! induction variable is an array walk, which is a different hypothesis.
 //!
+//! One kind of merge carries no walk: the same root at the same offset on
+//! every arm -- a stack parameter spilled and reloaded around a call, the one
+//! pointer both arms of an `if` leave alone -- and an `INDIRECT` is the same
+//! value carried across a call. Both are peeled to the root and their uses
+//! are read as the root's ([`carried`]); without that an x86-32 `__cdecl`
+//! function that makes a call never gets a record over its pointer parameter,
+//! because heritage guards the incoming argument slot with an `INDIRECT` at
+//! every call (`uhttpd`: `((uint4 *)a0)[0x66]` through 16 functions).
+//!
 //! For the same reason an index does not have to be dereferenced *here* to be an
 //! index: `ls`'s `mpsort` reads `base[0]` and `base[1]` itself and passes
 //! `&base[n]` to its recursive callee, and `base` is a `void **`.
@@ -143,6 +152,20 @@
 //! a global record is an absolute address of its own, and a global pointer is
 //! re-read after every call, so it always reaches a phi.
 //!
+//! # Records a base already points at (`structgrow`)
+//!
+//! A parameter can arrive typed with a record this pass minted in another
+//! function -- a callee parked `struct_5 *` for the pointer it takes, a
+//! caller's vote -- and a named composite is otherwise somebody's statement
+//! this pass does not measure. For a minted record it is the layout as measured
+//! so far, so this function's accesses at offsets it does not claim are read
+//! as more of it: the record's own claims are taken in as accesses beside this
+//! function's ([`grown_from_pointee`]), the union goes through the same prune
+//! and acceptance, and the ledger answers it with the containing structure,
+//! superseding the smaller one. uhttpd's `sub_804c63c` took the one-field
+//! record a callee's lone read had minted and spelled its own four reads as
+//! `*(uint4 *)&a0->field_0x0[0x198]`.
+//!
 //! # Known limits
 //!
 //! * The structure is as wide as its *surviving* fields, rounded up to the
@@ -177,7 +200,7 @@ use kuna_base::space::spacetype;
 use kuna_num::opcodes::OpCode;
 
 use crate::action::{Action, ActionBase, ActionContext, ActionGroupList, ApplyResult};
-use crate::context::VarnodeId;
+use crate::context::{OpId, VarnodeId};
 use crate::dtype::{type_metatype, Datatype, DatatypeKind, TypeFactory, TypeField};
 use crate::funcdata::Funcdata;
 
@@ -503,9 +526,21 @@ impl Evidence {
 /// against its own root included, so a pathological chain cannot recurse deeply.
 fn peel(
     data: &Funcdata,
+    vn: VarnodeId,
+    ev: &mut BTreeMap<VarnodeId, Evidence>,
+    budget: u32,
+) -> Option<(VarnodeId, intb)> {
+    peel_in(data, vn, ev, budget, &mut Vec::new())
+}
+
+/// [`peel`] with the merges already entered, so a loop-header phi that reaches
+/// itself is read as not trivial rather than followed around.
+fn peel_in(
+    data: &Funcdata,
     mut vn: VarnodeId,
     ev: &mut BTreeMap<VarnodeId, Evidence>,
     budget: u32,
+    seen: &mut Vec<OpId>,
 ) -> Option<(VarnodeId, intb)> {
     let mut off: intb = 0;
     for step in 0..budget {
@@ -518,6 +553,29 @@ fn peel(
         match op.code() {
             OpCode::CPUI_COPY | OpCode::CPUI_CAST => {
                 vn = op.get_in(0)?;
+            }
+            // The value carried across a call is the value.
+            OpCode::CPUI_INDIRECT => {
+                vn = op.get_in(0)?;
+            }
+            // A merge of one root at one offset on every arm is that root.
+            OpCode::CPUI_MULTIEQUAL => {
+                if seen.contains(&def) {
+                    return None;
+                }
+                seen.push(def);
+                let mut common: Option<(VarnodeId, intb)> = None;
+                for i in 0..op.num_input() {
+                    let input = op.get_in(i)?;
+                    let got = peel_in(data, input, ev, budget - step - 1, seen)?;
+                    match common {
+                        None => common = Some(got),
+                        Some(c) if c == got => {}
+                        Some(_) => return None,
+                    }
+                }
+                let (root, ioff) = common?;
+                return Some((root, off.wrapping_add(ioff)));
             }
             OpCode::CPUI_INT_ADD | OpCode::CPUI_PTRSUB => {
                 let a = op.get_in(0)?;
@@ -783,12 +841,50 @@ pub(crate) fn bytes_text(bytes: &[u8]) -> Option<bool> {
 /// Negative evidence that is not about an address: the base used as a plain
 /// integer, as an index, or flowing into a phi (an induction variable).
 fn note_uses(data: &Funcdata, base: VarnodeId, e: &mut Evidence) {
-    let Some(v) = data.vbank().get(base) else { return };
+    let mut seen = Vec::new();
+    note_uses_of(data, base, base, e, &mut seen);
+}
+
+/// Is the value `vn` the base `root` carried unchanged: through an `INDIRECT`
+/// (a call the register or slot survives), or a merge whose every arm is the
+/// root itself at offset zero?
+fn carried(data: &Funcdata, root: VarnodeId, def: OpId) -> bool {
+    let Some(op) = data.obank().get(def) else { return false };
+    match op.code() {
+        OpCode::CPUI_INDIRECT => op.get_in(0) == Some(root),
+        OpCode::CPUI_MULTIEQUAL => {
+            let mut ev = BTreeMap::new();
+            let mut seen = vec![def];
+            (0..op.num_input()).all(|i| {
+                op.get_in(i)
+                    .and_then(|input| peel_in(data, input, &mut ev, MAX_PEEL_DEPTH, &mut seen))
+                    .is_some_and(|(r, off)| r == root && off == 0)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// [`note_uses`] of `vn`, one of the values that carry `root` unchanged.
+fn note_uses_of(data: &Funcdata, root: VarnodeId, vn: VarnodeId, e: &mut Evidence, seen: &mut Vec<VarnodeId>) {
+    if seen.contains(&vn) || seen.len() > 64 {
+        return;
+    }
+    seen.push(vn);
+    let Some(v) = data.vbank().get(vn) else { return };
     let uses: Vec<_> = v.descend_iter().collect();
     for u in uses {
         let Some(op) = data.obank().get(u) else { continue };
         match op.code() {
-            OpCode::CPUI_MULTIEQUAL | OpCode::CPUI_INDIRECT => e.phi_reached = true,
+            OpCode::CPUI_MULTIEQUAL | OpCode::CPUI_INDIRECT => {
+                if carried(data, root, u) {
+                    if let Some(out) = op.get_out() {
+                        note_uses_of(data, root, out, e, seen);
+                    }
+                } else {
+                    e.phi_reached = true;
+                }
+            }
             // `p + n` for a non-constant `n` is an index, whether or not
             // this function dereferences the result: `mpsort` passes
             // `&base[n]` to its recursive callee and reads `base[0]` and
@@ -800,7 +896,7 @@ fn note_uses(data: &Funcdata, base: VarnodeId, e: &mut Evidence) {
             | OpCode::CPUI_PTRSUB => {
                 let other = if op.code() == OpCode::CPUI_PTRADD {
                     op.get_in(1)
-                } else if op.get_in(0) == Some(base) {
+                } else if op.get_in(0) == Some(vn) {
                     op.get_in(1)
                 } else {
                     op.get_in(0)
@@ -1033,8 +1129,9 @@ fn synthesize(data: &mut Funcdata) -> bool {
     let mut asks = Vec::new();
     let field_type = data.get_arch().field_type;
     for (base, e) in by_creation(data, &raw) {
-        let mut e = e.pruned();
-        if !accepts(data, *base, &e) {
+        let grown = grown_from_pointee(data, *base, e);
+        let mut e = grown.as_ref().unwrap_or(e).pruned();
+        if !accepts(data, *base, &e, grown.is_some()) {
             continue;
         }
         if field_type {
@@ -1121,7 +1218,7 @@ fn wants_settle_pass(data: &mut Funcdata) -> bool {
     raw.iter().any(|(base, e)| {
         let e = e.pruned();
         (is_lone_field(&e) || (headless && crate::kuna_structheadless::is_headless(e.slots.keys())))
-            && accepts(data, *base, &e)
+            && accepts(data, *base, &e, false)
     })
 }
 
@@ -1160,8 +1257,9 @@ pub(crate) fn answer_frame(
     answer(data, types, fields, size, &[], &[]).filter(|ct| ct.get_size() == size)
 }
 
-/// Every decline condition for a base, in one place.
-fn accepts(data: &mut Funcdata, base: VarnodeId, e: &Evidence) -> bool {
+/// Every decline condition for a base, in one place. `grown` says `e` is the
+/// union [`grown_from_pointee`] built over a record the base already points at.
+fn accepts(data: &mut Funcdata, base: VarnodeId, e: &Evidence, grown: bool) -> bool {
     let Some(v) = data.vbank().get(base) else { return false };
 
     // A record is synthesized over a parameter, under `locals` over a pointer a
@@ -1189,10 +1287,81 @@ fn accepts(data: &mut Funcdata, base: VarnodeId, e: &Evidence) -> bool {
         return false;
     }
     let lone = data.kuna_calleevote_closed() && !pointee_is_given(data, base, &ct, e);
-    let headless = lone
-        && crate::kuna_structheadless::admits(data, base, &ct)
-        && !(crate::kuna_structheadless::is_headless(e.slots.keys()) && points_past(data, &[base], e.extent()));
-    accepts_record(data, &ct, e, lone, headless)
+    // A record this pass minted settled whether its start is read when it was
+    // minted; its growth is held to the partial-view condition alone.
+    let headless = if grown {
+        !points_past(data, &[base], e.extent())
+    } else {
+        lone
+            && crate::kuna_structheadless::admits(data, base, &ct)
+            && !(crate::kuna_structheadless::is_headless(e.slots.keys()) && points_past(data, &[base], e.extent()))
+    };
+    let accepted = accepts_record(data, &ct, e, lone, headless, grown);
+    if trace_on() {
+        let storage = data
+            .vbank()
+            .get(base)
+            .map(|v| format!("{}:{:#x}:{}", v.get_space().get_name(), v.get_offset(), v.get_size()))
+            .unwrap_or_default();
+        eprintln!(
+            "[structsynth] fn={:#x} base {storage} ct={} slots={:?} dyn={} int={} phi={} lone={} headless={} grown={grown} -> {}",
+            data.get_address().get_offset(),
+            ct.get_name(),
+            e.slots.keys().collect::<Vec<_>>(),
+            e.dynamic_offset,
+            e.integer_use,
+            e.phi_reached,
+            lone,
+            headless,
+            accepted
+        );
+    }
+    accepted
+}
+
+/// (kuna `structgrow`) The evidence for a base that already points at a record
+/// this pass minted, read as that record's claims plus this function's own
+/// accesses; `None` when the base points at nothing of the kind or every access
+/// lands on a claim the record already makes.
+///
+/// A parameter arrives typed with a synthesized record from outside the
+/// function's own reading -- a callee parked `struct_5 *` for the pointer it
+/// takes (`protoorder`), a caller's vote -- and [`accepts_record`] declines
+/// every named composite, so what this function reads past that record's
+/// claims printed as an index into its filler: uhttpd's `sub_804c63c` took the
+/// one-field record a callee's lone read minted and spelled its own four reads
+/// `*(uint4 *)&a0->field_0x0[0x198]`. The record is the layout as measured so
+/// far; an access at an offset it does not claim is more of the same record.
+/// The union goes through the same prune and acceptance as any evidence, and
+/// the ledger answers it with the containing structure -- minted beside the
+/// smaller one, which it supersedes, and which the batch's convergence sweep
+/// then re-decides for the functions that named it.
+fn grown_from_pointee(data: &mut Funcdata, base: VarnodeId, e: &Evidence) -> Option<Evidence> {
+    let ct = vn_type(data, base)?;
+    let pt = ct.get_ptr_to()?;
+    if !ledger::is_minted(&pt) {
+        return None;
+    }
+    let claims: Vec<&TypeField> = (0..pt.num_depend())
+        .filter_map(|i| pt.get_field(i))
+        .filter(|f| f.field_type.get_metatype() != type_metatype::TYPE_ARRAY)
+        .collect();
+    if e.slots.keys().all(|off| claims.iter().any(|f| intb::from(f.offset) == *off)) {
+        return None;
+    }
+    let mut union = e.clone();
+    for f in claims {
+        union.record_access(intb::from(f.offset), f.field_type.get_size(), Some(Rc::clone(&f.field_type)), None);
+    }
+    Some(union)
+}
+
+/// Is the decision trace on (`KUNA_STRUCTSYNTH_TRACE=1`)?
+fn trace_on() -> bool {
+    use std::sync::LazyLock;
+    static ON: LazyLock<bool> =
+        LazyLock::new(|| std::env::var_os("KUNA_STRUCTSYNTH_TRACE").is_some_and(|v| v != "0"));
+    *ON
 }
 
 /// Does `locals` measure `base`: a value a call returned, alone in its
@@ -1392,12 +1561,15 @@ const MAX_OVERLAP_BACK: uintb = 16;
 /// parameter read at one constant offset other than zero ([`is_lone_field`]),
 /// `headless` one read at two or more with none of them zero
 /// ([`crate::kuna_structheadless`]).
-fn accepts_record(data: &Funcdata, ct: &Datatype, e: &Evidence, lone: bool, headless: bool) -> bool {
+fn accepts_record(data: &Funcdata, ct: &Datatype, e: &Evidence, lone: bool, headless: bool, grown: bool) -> bool {
     // Pointer-ness is not invented here.
     if ct.get_metatype() != type_metatype::TYPE_PTR {
         return false;
     }
-    if points_at_named_composite(ct) {
+    // A named composite is somebody's statement -- unless it is a record this
+    // pass minted and `e` is that record's claims plus this function's
+    // ([`grown_from_pointee`]).
+    if points_at_named_composite(ct) && !grown {
         return false;
     }
     // Negative evidence.
