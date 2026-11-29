@@ -152,6 +152,7 @@ pub fn function_tables(
     let end = end.unwrap_or(u64::MAX).min(lo.saturating_add(MAX_EXTENT));
     let mut fold =
         Fold { vals: Vec::new(), tables: BTreeSet::new(), cases: BTreeMap::new(), calls, at: u64::MAX, joined: false };
+    let _context = translate.decode_context_scope();
     let mut at = lo;
     while at < end {
         let addr = Address::new(std::rc::Rc::clone(&space), at);

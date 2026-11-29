@@ -356,13 +356,9 @@ impl Image<'_> {
         let space = self.arch.manage().get_default_code_space()?.clone();
         let address = Address::new(space, at);
         let mut collect = Collect::default();
-        let len = u64::try_from(
-            self.arch
-                .translate()
-                .one_instruction(&mut collect, &address)
-                .ok()?,
-        )
-        .ok()?;
+        let translate = self.arch.translate();
+        let _context = translate.decode_context_scope();
+        let len = u64::try_from(translate.one_instruction(&mut collect, &address).ok()?).ok()?;
         let next = at.checked_add(len)?;
         if len == 0 || next > end || collect.0.is_empty() || collect.0.len() > MAX_FORWARD_OPS {
             return None;

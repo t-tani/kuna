@@ -895,6 +895,7 @@ pub fn probe_callee_return_writes<T: kuna_sleigh::translate::Translate + ?Sized>
     let mut seen: std::collections::HashSet<(int4, u64)> = std::collections::HashSet::new();
     let mut todo: Vec<Address> = vec![entry.clone()];
     let mut budget = MAX_PROBE_INSTRUCTIONS;
+    let _context = tr.decode_context_scope();
     while let Some(at) = todo.pop() {
         let Some(sp) = at.get_space() else {
             res.complete = false;

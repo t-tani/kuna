@@ -514,7 +514,9 @@ struct Insn {
 /// Decode the instruction at `at`.
 fn decode(arch: &Architecture, at: &Address) -> Option<Insn> {
     let mut c = Collect::default();
-    let len = arch.translate().one_instruction(&mut c, at).ok().filter(|&n| n > 0)?;
+    let translate = arch.translate();
+    let _context = translate.decode_context_scope();
+    let len = translate.one_instruction(&mut c, at).ok().filter(|&n| n > 0)?;
     let reg = |v: &VarnodeData| v.space.as_ref().is_some_and(|s| s.get_type() == spacetype::IPTR_PROCESSOR);
     let copies = c
         .ops

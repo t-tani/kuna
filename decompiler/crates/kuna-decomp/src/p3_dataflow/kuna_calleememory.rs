@@ -728,20 +728,23 @@ pub fn seed(arch: &mut crate::architecture::Architecture, fd: &mut Funcdata) {
         };
         let key = (space.get_index(), entry.get_offset());
         if !arch.kuna_callee_memory_cache.contains_key(&key) {
-            let translator = arch.translate();
-            let summary = walk(
-                |at| {
-                    let mut emit = Emit::default();
-                    let length = translator.one_instruction(&mut emit, at).ok()?;
-                    Some((length, emit.0))
-                },
-                &entry,
-                stack,
-                register,
-                memory_space,
-                link,
-            )
-            .unwrap_or_default();
+            let summary = {
+                let translator = arch.translate();
+                let _context = translator.decode_context_scope();
+                walk(
+                    |at| {
+                        let mut emit = Emit::default();
+                        let length = translator.one_instruction(&mut emit, at).ok()?;
+                        Some((length, emit.0))
+                    },
+                    &entry,
+                    stack,
+                    register,
+                    memory_space,
+                    link,
+                )
+                .unwrap_or_default()
+            };
             arch.kuna_callee_memory_cache.insert(key, Rc::new(summary));
         }
         if let Some(summary) = arch.kuna_callee_memory_cache.get(&key) {

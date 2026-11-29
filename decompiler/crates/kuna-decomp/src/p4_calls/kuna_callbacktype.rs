@@ -1040,6 +1040,7 @@ fn straight_to_return(arch: &Architecture, call: &Address, ret: &Address, value:
         return true;
     }
     let tr = arch.translate();
+    let _context = tr.decode_context_scope();
     let mut at = call.clone();
     for step in 0..STRAIGHT_PATH_INSTRUCTIONS {
         let mut emit = RawEmit::default();
@@ -1257,6 +1258,7 @@ fn write_zero(code: OpCode, out: &Raw, ins: &[Raw], st: &mut ZeroState, window: 
 /// RETURN at all.
 fn zero_at_every_return(arch: &Architecture, entry: &Address, window: Range, stop_at: &[uintb]) -> Option<u32> {
     let tr = arch.translate();
+    let _context = tr.decode_context_scope();
     let be = entry.get_space()?.is_big_endian();
     let mut seen: HashMap<uintb, u32> = HashMap::new();
     let mut work: Vec<(Address, u32)> = vec![(entry.clone(), 0)];

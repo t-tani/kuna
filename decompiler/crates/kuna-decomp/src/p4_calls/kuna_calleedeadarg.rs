@@ -1350,6 +1350,12 @@ pub fn probe_entry_with<T: kuna_sleigh::translate::Translate + ?Sized>(
     }
     let start = vec![Frame { at: entry.clone(), written: ByteSet::new(), pushed: Pushed::default() }];
     let mut skips = Vec::new();
+    // A probe asks what the bytes do; the decoder's `globalset`s are not its
+    // to keep. On ARM a `blx` in a body read under a wrong `TMode` (an
+    // overrides' Thumb declaration filled the database past the next split)
+    // committed the mode at its target for good, and the function there
+    // decoded differently after this caller than before it.
+    let _context = tr.decode_context_scope();
     walk(tr, &mut res, start, if follow { Skips::Aside(&mut skips) } else { Skips::Dropped }, traps, stack_args);
     if res.complete && !skips.is_empty() {
         let mut late = CalleeEntryDead { reg_idx, complete: true, ..CalleeEntryDead::default() };

@@ -554,6 +554,7 @@ fn first_touch(translate: &dyn Translate, code_space: &Rc<AddrSpace>, reg: &str,
             && want.offset < v.offset + u64::from(v.size)
     };
     let is_sp = |v: &VarnodeData| sp.as_ref().is_some_and(|sp| index(v) == index(sp) && v.offset == sp.offset);
+    let _context = translate.decode_context_scope();
     let mut vma = f;
     for _ in 0..64 {
         let mut ops = Ops(Vec::new());

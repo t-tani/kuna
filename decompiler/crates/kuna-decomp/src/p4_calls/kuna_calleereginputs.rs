@@ -646,6 +646,7 @@ fn walk(arch: &Architecture, entry: &Address) -> Option<u8> {
     let space = entry.get_space()?.clone();
     let regs = registers(arch)?;
     let translate = arch.translate();
+    let _context = translate.decode_context_scope();
     let mut at = entry.get_offset();
     let mut written = [0u8; 6];
     let mut read = 0u8;

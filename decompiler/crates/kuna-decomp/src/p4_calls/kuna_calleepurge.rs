@@ -417,7 +417,9 @@ fn decode(arch: &Architecture, space: &Rc<AddrSpace>, at: uintb) -> Option<Decod
         return Some(hit.clone());
     }
     let mut collect = Collect::default();
-    let len = arch.translate().one_instruction(&mut collect, &Address::new(space.clone(), at)).ok()?;
+    let translate = arch.translate();
+    let _context = translate.decode_context_scope();
+    let len = translate.one_instruction(&mut collect, &Address::new(space.clone(), at)).ok()?;
     let found: Decoded = Rc::new((collect.0, len.max(1) as uintb));
     let mut cache = arch.kuna_callee_purge.borrow_mut();
     if cache.decoded.len() >= DECODED {

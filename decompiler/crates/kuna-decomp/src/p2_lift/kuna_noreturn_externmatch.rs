@@ -187,6 +187,7 @@ pub fn is_stub_body(arch: &Architecture, entry: &Address) -> bool {
     let Some(image) = translate.loader_rc().try_borrow().ok().and_then(|loader| loader.shared_bytes()) else {
         return false;
     };
+    let _context = translate.decode_context_scope();
     let mut ops = EntryOps::default();
     let len = translate.one_instruction_checked(&mut ops, entry, image.as_ref());
     let Some((&(last, relative), rest)) = ops.0.split_last() else {
