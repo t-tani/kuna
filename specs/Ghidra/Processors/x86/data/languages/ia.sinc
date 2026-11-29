@@ -412,6 +412,7 @@ define context contextreg
   highseg=(8,8)         # high bit of segover will be set for ES, FS, GS
   protectedMode=(11,11)   # 0 for real mode, 1 for protected mode
   # End stored context
+  addrover=(3,3)        # (kuna) this instruction carries a 0x67 prefix (set locally by the prefix constructor, never stored)
 
   mandover=(12,14)          # 0x66 0xf2 or 0xf3 overrides (for mandatory prefixes)
     repneprefx=(12,12)      # 0xf2 REPNE prefi
@@ -2359,7 +2360,7 @@ macro fucompe(val1, val2) {
 :^instruction is instrPhase=0 & over=0x64; instruction     [ segover=5; ]  {} # FS override
 :^instruction is instrPhase=0 & over=0x65; instruction     [ segover=6; ]  {} # GS override
 :^instruction is instrPhase=0 & over=0x66; instruction     [ opsize=opsize $xor 1; mandover = mandover $xor 1; ] {} # Operand size override
-:^instruction is instrPhase=0 & over=0x67; instruction     [ addrsize=addrsize $xor 1; ] {} # Address size override
+:^instruction is instrPhase=0 & over=0x67; instruction     [ addrsize=addrsize $xor 1; addrover=1; ] {} # Address size override
 :^instruction is instrPhase=0 & over=0xf2; instruction     [ repneprefx=1; repprefx=0; ] {}
 :^instruction is instrPhase=0 & over=0xf3; instruction     [ repneprefx=0; repprefx=1; ] {}
 :^instruction is instrPhase=0 & over=0xf0; instruction     [ lockprefx=1; ] {}
@@ -2975,6 +2976,14 @@ with : lockprefx=0 {
 
 :CALL rel32     is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0xe8; rel32     { push24(&:4 inst_next); call rel32; }
 :CALL rel32     is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0xe8; rel32     { push44(&:4 inst_next); call rel32; }
+# (kuna) A 0x67 prefix on a near call in 32-bit code (`addr32 call f`, 67 e8
+# rel32: what GNU ld relaxes `call *f@GOT` to in a -fno-plt / -z now link, a
+# third of the calls in such an image) does not shrink the stack: the stack
+# address size is the stack segment's, not the instruction's. `addrsize=0`
+# with the prefix seen is 32-bit code, and the return address is pushed with
+# ESP; without the prefix it is 16-bit code with a 32-bit operand (`66 e8` in
+# -m16 output), where SP is right.
+:CALL rel32     is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & addrover=1 & opsize=1 & byte=0xe8; rel32     { push44(&:4 inst_next); call rel32; }
 @ifdef IA64
 :CALL rel32     is $(LONGMODE_ON) & vexMode=0 & (opsize=1 | opsize=2) & byte=0xe8; rel32     { push88(&:8 inst_next); call rel32; }
 @endif
@@ -2982,6 +2991,7 @@ with : lockprefx=0 {
 #  When is a call a Jump, when it jumps right after.  Not always the case but...
 :CALL rel32     is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0xe8; simm32=0 & rel32      { push24(&:4 inst_next); goto rel32; }
 :CALL rel32     is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0xe8; simm32=0 & rel32      { push44(&:4 inst_next); goto rel32; }
+:CALL rel32     is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & addrover=1 & opsize=1 & byte=0xe8; simm32=0 & rel32      { push44(&:4 inst_next); goto rel32; }
 @ifdef IA64
 :CALL rel32     is $(LONGMODE_ON) & vexMode=0 & (opsize=1 | opsize=2) & byte=0xe8; simm32=0 & rel32      { push88(&:8 inst_next); goto rel32; }
 @endif

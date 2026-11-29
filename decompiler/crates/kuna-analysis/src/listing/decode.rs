@@ -505,6 +505,35 @@ mod tests {
         assert!(decoded.stored_scalar_values.is_empty());
     }
 
+    /// `addr32 call` (`67 e8 rel32`): what GNU ld relaxes `call *f@GOT` to in
+    /// a `-fno-plt` i386 link (a third of the calls in such an image). The
+    /// prefix changes the operand's address size, not the stack's: the return
+    /// address goes through ESP exactly as it does without the prefix, not
+    /// through the 16-bit SP the bare `addrsize=0` constructor used — which
+    /// rendered every such call as `*(segment(ss, sp)) = return; f();` with
+    /// the arguments stored through an `esp`-typed local instead.
+    #[test]
+    fn decoded_x86_addr32_call_pushes_through_esp() {
+        let plain = [0xe8, 0x00, 0x01, 0x00, 0x00];
+        let addr32 = [0x67, 0xe8, 0x00, 0x01, 0x00, 0x00];
+        for bytes in [&plain[..], &addr32[..]] {
+            let (sleigh, ram, _) = x86_with(bytes, false);
+            let decoded = decode_one(&sleigh, 0x1000, &ram, true, true).unwrap();
+            assert_eq!(decoded.mnemonic, "CALL");
+            assert_eq!(decoded.len as usize, bytes.len());
+            let esp = sleigh.get_register("ESP").unwrap();
+            let stack_writes: Vec<(u64, u32)> = decoded
+                .ops
+                .iter()
+                .filter(|op| op.opcode == OpCode::CPUI_INT_SUB)
+                .filter_map(|op| op.in0.as_ref())
+                .filter(|v| v.space.as_ref().is_some_and(|s| s.get_name() == "register") && v.offset == esp.offset)
+                .map(|v| (v.offset, v.size))
+                .collect();
+            assert_eq!(stack_writes, vec![(esp.offset, 4)], "{bytes:02x?}: {:?}", decoded.ops);
+        }
+    }
+
     #[test]
     fn combined_listing_capture_uses_one_read_and_skips_assembly_after_lift_failure() {
         let (sleigh, ram, reads) = x86_with(&[0x68, 0x00, 0x20, 0x00, 0x00], false);

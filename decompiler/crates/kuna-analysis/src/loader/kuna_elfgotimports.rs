@@ -29,7 +29,11 @@ use crate::pass::{AnalysisCtx, AnalysisOutput, AnalysisPass, Phase};
 /// `(slot VMA, symbol name)` for every `GLOB_DAT` slot whose symbol is undefined
 /// in this image, and every MIPS GOT-window slot of one. Empty for a non-ELF
 /// input, a relocatable object, or a machine neither `dynrelocs` nor the MIPS
-/// reader handles.
+/// reader handles. The relocations are read through the section table when
+/// there is one; an image without a usable section table (`object` then
+/// yields no dynamic relocation and no dynamic symbol) takes the dynamic
+/// segment itself — the only route for the sectionless `-z now` musl link,
+/// whose every import is a `GLOB_DAT` slot called through `call *slot`.
 pub(crate) fn resolve(file: &object::File, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> {
     let mut out = Vec::new();
     if file.format() != object::BinaryFormat::Elf || file.kind() == object::ObjectKind::Relocatable {
@@ -41,26 +45,28 @@ pub(crate) fn resolve(file: &object::File, bytes: &[u8]) -> Vec<(u64, Vec<u8>)> 
     let Some((_, r_glob_dat, _)) = crate::loader::kuna_dynrelocs::reloc_triple(file.architecture()) else {
         return out;
     };
-    let Some(relocs) = file.dynamic_relocations() else {
-        return out;
-    };
-    let imports: std::collections::HashMap<usize, Vec<u8>> = file
-        .dynamic_symbols()
-        .filter(|s| s.is_undefined())
-        .filter_map(|s| {
-            let name = crate::loader::elf_plt::strip_version(s.name_bytes().ok()?);
-            (!name.is_empty()).then_some((s.index().0, name))
-        })
-        .collect();
-    for (offset, reloc) in relocs {
-        if reloc.flags() != (RelocationFlags::Elf { r_type: r_glob_dat }) {
-            continue;
-        }
-        if let RelocationTarget::Symbol(idx) = reloc.target() {
-            if let Some(name) = imports.get(&idx.0) {
-                out.push((offset, name.clone()));
+    if let Some(relocs) = file.dynamic_relocations() {
+        let imports: std::collections::HashMap<usize, Vec<u8>> = file
+            .dynamic_symbols()
+            .filter(|s| s.is_undefined())
+            .filter_map(|s| {
+                let name = crate::loader::elf_plt::strip_version(s.name_bytes().ok()?);
+                (!name.is_empty()).then_some((s.index().0, name))
+            })
+            .collect();
+        for (offset, reloc) in relocs {
+            if reloc.flags() != (RelocationFlags::Elf { r_type: r_glob_dat }) {
+                continue;
+            }
+            if let RelocationTarget::Symbol(idx) = reloc.target() {
+                if let Some(name) = imports.get(&idx.0) {
+                    out.push((offset, name.clone()));
+                }
             }
         }
+    }
+    if out.is_empty() {
+        out = crate::loader::elf_dynseg::undefined_slots_of_type(bytes, r_glob_dat);
     }
     out
 }

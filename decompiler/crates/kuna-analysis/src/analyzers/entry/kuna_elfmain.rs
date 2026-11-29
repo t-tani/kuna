@@ -216,7 +216,7 @@ fn main_claim(file: &object::File, bytes: &[u8]) -> Option<(u64, Source)> {
         return None;
     }
     // One pass over the symbol names, cheaper than the decode below.
-    let (names_runtime, main_symbol) = scan_runtime_names(file);
+    let (names_runtime, main_symbol) = scan_runtime_names(file, bytes);
     if !names_runtime {
         return None;
     }
@@ -368,14 +368,12 @@ enum MainSymbol {
 /// puts in that register. The second is how a non-stripped ELF says which
 /// function that is. The GNU version suffix is stripped because a versioned
 /// import spells the name `__libc_start_main@GLIBC_2.34`.
-fn scan_runtime_names(file: &object::File) -> (bool, MainSymbol) {
+fn scan_runtime_names(file: &object::File, bytes: &[u8]) -> (bool, MainSymbol) {
     let mut runtime = false;
     let mut main = MainSymbol::Absent;
-    for sym in file.symbols().chain(file.dynamic_symbols()) {
-        let Ok(name) = sym.name_bytes() else { continue };
+    let mut see = |name: &[u8], defined: bool, addr: u64| {
         if name == MAIN.as_bytes() {
-            let defined = !sym.is_undefined() && sym.kind() == object::SymbolKind::Text;
-            let addr = super::thumb_masked(file, sym.address());
+            let addr = super::thumb_masked(file, addr);
             main = match main {
                 MainSymbol::Absent if defined && addr != 0 => MainSymbol::At(addr),
                 MainSymbol::At(seen) if defined && seen == addr => main,
@@ -383,6 +381,17 @@ fn scan_runtime_names(file: &object::File) -> (bool, MainSymbol) {
             };
         } else if !runtime && crate::loader::elf_plt::strip_version(name) == LIBC_START_MAIN {
             runtime = true;
+        }
+    };
+    for sym in file.symbols().chain(file.dynamic_symbols()) {
+        let Ok(name) = sym.name_bytes() else { continue };
+        see(name, !sym.is_undefined() && sym.kind() == object::SymbolKind::Text, sym.address());
+    }
+    // A sectionless image hands `object` no dynamic symbol table; the dynamic
+    // segment names the same symbols, `__libc_start_main` among them.
+    if file.dynamic_symbols().next().is_none() {
+        for sym in crate::loader::elf_dynseg::dynamic_symbols(bytes) {
+            see(&sym.name, sym.in_section() && sym.st_info & 0xf == 2, sym.value);
         }
     }
     (runtime, main)
@@ -486,6 +495,90 @@ mod tests {
         assert_eq!(claim("msvc_rtti_x64.exe"), None, "PE is entrymainproto's");
         assert_eq!(claim("unmapped_call_x86_64"), None, "static, stripped, no crt1 name");
         assert_eq!(claim("poolref_arm_le32"), None, "no __libc_start_main anywhere");
+    }
+
+    /// A sectionless non-PIE i386 executable: two `PT_LOAD`s and a
+    /// `PT_DYNAMIC` naming `__libc_start_main` (undefined, through `DT_HASH` /
+    /// `DT_SYMTAB` / `DT_STRTAB`), `_start` at 0x8048100 built from `start`,
+    /// `main` (`xor eax,eax; ret`) at 0x8048120, a GOT word at 0x8049260
+    /// holding `main`. No section header at all, so every name and byte the
+    /// claim rests on came through the program header.
+    fn sectionless_i386(start: &[u8]) -> Vec<u8> {
+        let mut b = vec![0u8; 0x300];
+        let w16 = |b: &mut Vec<u8>, at: usize, v: u16| b[at..at + 2].copy_from_slice(&v.to_le_bytes());
+        let w32 = |b: &mut Vec<u8>, at: usize, v: u32| b[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        b[..7].copy_from_slice(b"\x7fELF\x01\x01\x01");
+        w16(&mut b, 16, 2); // ET_EXEC
+        w16(&mut b, 18, 3); // EM_386
+        w32(&mut b, 20, 1);
+        w32(&mut b, 24, 0x8048100); // e_entry
+        w32(&mut b, 28, 52); // e_phoff
+        w16(&mut b, 40, 52);
+        w16(&mut b, 42, 32);
+        w16(&mut b, 44, 3);
+        w16(&mut b, 46, 40);
+        // (p_type, p_offset, p_vaddr, p_filesz = p_memsz, p_flags)
+        for (i, (ty, off, vaddr, size, flags)) in
+            [(1u32, 0u32, 0x8048000u32, 0x200u32, 5u32), (1, 0x200, 0x8049200, 0x100, 6), (2, 0x200, 0x8049200, 0x30, 6)]
+                .into_iter()
+                .enumerate()
+        {
+            let at = 52 + 32 * i;
+            w32(&mut b, at, ty);
+            w32(&mut b, at + 4, off);
+            w32(&mut b, at + 8, vaddr);
+            w32(&mut b, at + 12, vaddr);
+            w32(&mut b, at + 16, size);
+            w32(&mut b, at + 20, size);
+            w32(&mut b, at + 24, flags);
+            w32(&mut b, at + 28, 4);
+        }
+        b[0x100..0x100 + start.len()].copy_from_slice(start);
+        b[0x120..0x123].copy_from_slice(&[0x31, 0xc0, 0xc3]); // main
+        for (i, v) in [1u32, 2, 1, 0, 0].into_iter().enumerate() {
+            w32(&mut b, 0x140 + 4 * i, v); // DT_HASH: nbucket 1, nchain 2
+        }
+        w32(&mut b, 0x170, 1); // sym 1: st_name 1
+        b[0x17c] = 0x12; // STB_GLOBAL, STT_FUNC; st_shndx 0
+        b[0x181..0x181 + 17].copy_from_slice(b"__libc_start_main");
+        for (i, (tag, val)) in [(4u32, 0x8048140u32), (5, 0x8048180), (6, 0x8048160), (11, 16), (10, 19), (0, 0)]
+            .into_iter()
+            .enumerate()
+        {
+            w32(&mut b, 0x200 + 8 * i, tag);
+            w32(&mut b, 0x204 + 8 * i, val);
+        }
+        w32(&mut b, 0x260, 0x8048120); // the GOT word crt pushes: main
+        b
+    }
+
+    /// i386 crt1 hands `main` over as the last push before the
+    /// `__libc_start_main` call — musl's `_start_c` pushes the GOT word that
+    /// holds it, glibc's `_start` pushes it as an immediate behind the
+    /// `init`/`fini` immediates, which land in code too and are told apart
+    /// only by the call not following them. The image has no sections and
+    /// `object` sees no dynamic symbol: the names come from `PT_DYNAMIC`.
+    #[test]
+    fn claims_the_i386_push_before_the_call_on_a_sectionless_image() {
+        // push dword ptr [0x8049260]; call dword ptr [0x8049264]; hlt
+        let musl = [0xff, 0x35, 0x60, 0x92, 0x04, 0x08, 0xff, 0x15, 0x64, 0x92, 0x04, 0x08, 0xf4];
+        // push 0x8048130 (fini); push 0x8048128 (init); push ecx; push esi;
+        // push 0x8048120 (main); call rel32; hlt
+        let glibc = [
+            0x68, 0x30, 0x81, 0x04, 0x08, 0x68, 0x28, 0x81, 0x04, 0x08, 0x51, 0x56, 0x68, 0x20, 0x81, 0x04, 0x08,
+            0xe8, 0x00, 0x00, 0x00, 0x00, 0xf4,
+        ];
+        for start in [&musl[..], &glibc[..]] {
+            let bytes = sectionless_i386(start);
+            let file = object::File::parse(bytes.as_slice()).unwrap();
+            assert_eq!(file.sections().count(), 0);
+            assert_eq!(file.dynamic_symbols().count(), 0);
+            assert_eq!(main_claim(&file, &bytes), Some((0x8048120, Source::Decoded)));
+        }
+        // Without the call right after the push nothing is claimed.
+        let bytes = sectionless_i386(&[0xff, 0x35, 0x60, 0x92, 0x04, 0x08, 0x90, 0x90, 0x90, 0x90, 0x90, 0xf4]);
+        let file = object::File::parse(bytes.as_slice()).unwrap();
+        assert_eq!(main_claim(&file, &bytes), None);
     }
 
     /// A 64-bit little-endian `ET_DYN` with one `PT_DYNAMIC` header whose

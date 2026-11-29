@@ -1075,7 +1075,28 @@ fn section_bytes_containing(file: &object::File, vma: u64) -> Option<(u64, Vec<u
             }
         }
     }
+    // (kuna) No section holds the address — a sectionless image, or one whose
+    // table is corrupt — but the program header still maps it: the segment's
+    // file bytes are the same bytes the section would have handed out.
+    for seg in file.segments() {
+        let addr = seg.address();
+        let size = seg.size();
+        if size == 0 || vma < addr || vma >= addr.saturating_add(size) {
+            continue;
+        }
+        if let Ok(d) = seg.data() {
+            return Some((addr, d.to_vec()));
+        }
+    }
     None
+}
+
+/// Up to `len` bytes at `vma` ([`section_bytes_containing`]'s window, cut at
+/// the address).
+fn bytes_at(file: &object::File, vma: u64, len: usize) -> Option<Vec<u8>> {
+    let (addr, data) = section_bytes_containing(file, vma)?;
+    let off = usize::try_from(vma - addr).ok()?;
+    data.get(off..(off.checked_add(len)?).min(data.len())).map(|d| d.to_vec())
 }
 
 // ===========================================================================
@@ -1122,7 +1143,61 @@ fn libc_start_main_target(file: &object::File, entry: u64) -> Option<u64> {
         A::Arm => arm_main_target(file, entry),
         A::Riscv64 | A::Riscv32 => riscv_main_target(file, entry),
         A::PowerPc => ppc32_main_target(file, entry),
+        A::I386 => i386_main_target(file, entry),
         _ => None,
+    }
+}
+
+/// i386 `_start` idiom: `main` is the last argument pushed before the
+/// `__libc_start_main` call. glibc's crt1 pushes it as an immediate
+/// (`push imm32`, `68 <imm32>`); musl's `_start_c` pushes the word a GOT slot
+/// holds (`push dword ptr [abs32]`, `ff 35 <abs32>`, the slot statically
+/// filled in a non-PIE link). In both the call is the very next instruction,
+/// which is what tells `main` from the `init`/`fini` pointers pushed a few
+/// instructions earlier: a candidate counts only when `e8 rel32` / `ff /2`
+/// begins right after it (`nop` padding allowed) and the pushed address lies
+/// in an executable section. Two distinct candidates are a clean miss. The
+/// PIE forms (`push dword ptr [ebx+off]`, `lea eax,[ebx+off]; push eax`) are
+/// not read: they need the GOT base `_start` computes at run time.
+fn i386_main_target(file: &object::File, entry: u64) -> Option<u64> {
+    let window = bytes_at(file, entry, 0x80)?;
+    let execs = executable_sections(file);
+    let mut hits: Vec<u64> = Vec::new();
+    let mut i = 0usize;
+    while i + 5 <= window.len() {
+        let (len, main) = if window[i] == 0x68 {
+            (5usize, Some(u64::from(read_u32(&window[i + 1..], true))))
+        } else if window[i] == 0xff && window[i + 1] == 0x35 && i + 6 <= window.len() {
+            let slot = u64::from(read_u32(&window[i + 2..], true));
+            (6usize, bytes_at(file, slot, 4).filter(|w| w.len() == 4).map(|w| u64::from(read_u32(&w, true))))
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(main) = main {
+            if main != 0 && in_executable_section(&execs, main) && x86_call_at(&window, i + len) {
+                hits.push(main);
+            }
+        }
+        i += 1;
+    }
+    hits.sort_unstable();
+    hits.dedup();
+    match hits.as_slice() {
+        [main] => Some(*main),
+        _ => None,
+    }
+}
+
+/// Does a `call` (`e8 rel32`, or `ff /2`) begin at `off`, past any `nop`?
+fn x86_call_at(window: &[u8], mut off: usize) -> bool {
+    while window.get(off) == Some(&0x90) {
+        off += 1;
+    }
+    match window.get(off) {
+        Some(0xe8) => true,
+        Some(0xff) => window.get(off + 1).is_some_and(|modrm| (modrm >> 3) & 0x7 == 2),
+        _ => false,
     }
 }
 

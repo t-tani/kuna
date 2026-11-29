@@ -42,7 +42,7 @@
 //! Total and non-panicking: a truncated, hostile or simply sectionless-and-static
 //! file yields `None`/empty and leaves the caller's behavior unchanged.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
@@ -463,6 +463,65 @@ fn read_reloc_table(
         }
         out.entry(r_offset).or_insert_with(|| super::elf_plt::strip_version(name));
     }
+}
+
+/// The GOT slots of relocation type `r_type` whose dynamic symbol is
+/// **undefined** in this image, `(slot VMA, name)`, read from the dynamic
+/// segment alone (`DT_JMPREL`, `DT_RELA`, `DT_REL`, through `DT_SYMTAB` /
+/// `DT_STRTAB` and the `PT_LOAD` map). What [`crate::loader::kuna_elfgotimports`]
+/// needs when the section table is gone: a `-z now` musl link calls its
+/// imports through `GLOB_DAT` slots with no PLT at all (`call *slot`), and
+/// a sectionless image hands `object` no relocation section to read.
+pub(crate) fn undefined_slots_of_type(bytes: &[u8], r_type: u32) -> Vec<(u64, Vec<u8>)> {
+    let Some(img) = Image::parse(bytes) else { return Vec::new() };
+    let Some(tags) = dynamic_tags(bytes) else { return Vec::new() };
+    let get = |t: u64| tags.iter().rev().find(|&&(tag, _)| tag == t).map(|&(_, v)| v);
+    let (Some(symtab), Some(strtab)) = (get(DT_SYMTAB), get(DT_STRTAB)) else { return Vec::new() };
+    let abi_syment = if img.is64 { 24 } else { 16 };
+    let syment = get(DT_SYMENT).filter(|&s| s >= abi_syment).unwrap_or(abi_syment);
+    let jmprel = match get(DT_PLTREL) {
+        Some(DT_RELA) => (get(DT_JMPREL), get(DT_PLTRELSZ), true),
+        Some(DT_REL) => (get(DT_JMPREL), get(DT_PLTRELSZ), false),
+        _ => (None, None, true),
+    };
+    let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    for (base, size, rela) in [jmprel, (get(DT_RELA), get(DT_RELASZ), true), (get(DT_REL), get(DT_RELSZ), false)] {
+        let (Some(base), Some(size)) = (base, size) else { continue };
+        let entsz: u64 = match (img.is64, rela) {
+            (true, true) => 24,
+            (true, false) => 16,
+            (false, true) => 12,
+            (false, false) => 8,
+        };
+        let n = (size / entsz).min(img.bytes.len() as u64 / entsz.max(1));
+        for i in 0..n {
+            let Some(off) = i.checked_mul(entsz).and_then(|d| base.checked_add(d)).and_then(|v| img.off_of(v)) else {
+                break;
+            };
+            let (Some(r_offset), Some(r_info)) = (img.wordat(off), img.wordat(off + if img.is64 { 8 } else { 4 })) else {
+                break;
+            };
+            let (sym, kind) = if img.is64 { (r_info >> 32, (r_info & 0xffff_ffff) as u32) } else { (r_info >> 8, (r_info & 0xff) as u32) };
+            if kind != r_type || sym == 0 || !seen.insert(r_offset) {
+                continue;
+            }
+            let Some(st_off) = sym.checked_mul(syment).and_then(|d| symtab.checked_add(d)).and_then(|v| img.off_of(v)) else {
+                continue;
+            };
+            let shndx = if img.is64 { img.u16at(st_off + 6) } else { img.u16at(st_off + 14) };
+            if shndx != Some(0) {
+                continue;
+            }
+            let Some(st_name) = img.u32at(st_off).filter(|&n| n != 0) else { continue };
+            let Some(name) = strtab.checked_add(u64::from(st_name)).and_then(|v| img.cstr_at(v)) else { continue };
+            if !name.is_empty() {
+                out.push((r_offset, super::elf_plt::strip_version(name)));
+            }
+        }
+    }
+    out.sort_unstable_by_key(|(slot, _)| *slot);
+    out
 }
 
 #[cfg(test)]
