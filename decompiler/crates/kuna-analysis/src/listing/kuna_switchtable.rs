@@ -257,6 +257,9 @@ pub(super) fn register_targets(
     reach: &Reach,
 ) -> TableRead {
     let max_entries = reach.max_entries;
+    if std::env::var("KUNA_SWITCH_TRACE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+        eprintln!("[switch] dispatch {from:#x}: asked, branch operand {}:{:#x}:{}", branch.space.as_ref().map_or("?", |s| s.get_name()), branch.offset, branch.size);
+    }
     // Nothing is read for a jump whose target is not in a register or a
     // temporary: `jmp qword ptr [__imp_X]` branches on a data-space varnode and
     // is a forwarding veneer, which is the shape this must never walk back from.
@@ -304,6 +307,18 @@ pub(super) fn register_targets(
             }
         }
     }
+    // (kuna) `KUNA_SWITCH_TRACE=1`: what the slice back from a dispatch found.
+    let trace = std::env::var("KUNA_SWITCH_TRACE").is_ok_and(|v| v != "0" && !v.is_empty());
+    if trace {
+        eprintln!(
+            "[switch] dispatch {from:#x}: slice of {} insns ({:#x}..), gap {:?}, value at the jump {:?}, {} values held",
+            slice.len(),
+            slice.first().map(|(v, _)| *v).unwrap_or(0),
+            gap,
+            dispatch,
+            vals.len()
+        );
+    }
     let shape = match dispatch {
         Some(Val::Case { table, base }) => Shape::Delta { table, base },
         Some(Val::Entry { table, width, .. }) if width == pool.ptr_width() => Shape::Pointer { table },
@@ -328,7 +343,11 @@ pub(super) fn register_targets(
     let masked = index.and_then(|at| {
         mask_limit(translate, code_space, data_space, decoded, from, at, max_entries)
     });
-    match (guard_limit(translate, code_space, data_space, decoded, from, reach), masked) {
+    let guard = guard_limit(translate, code_space, data_space, decoded, from, reach);
+    if trace {
+        eprintln!("[switch] dispatch {from:#x}: guard {guard:?}, mask {masked:?}");
+    }
+    match (guard, masked) {
         (Ok(limit), masked) => {
             let limit = masked.map_or(limit, |n| n.min(limit));
             TableRead { cases: read(limit), stated: Some(limit), gap: None, unbounded: false }
@@ -562,11 +581,16 @@ fn guard_limit(
             };
         }
         let ops = cap.ops();
+        let trace = std::env::var("KUNA_SWITCH_TRACE").is_ok_and(|v| v != "0" && !v.is_empty());
         match &guard {
             None => {
                 if let Some(at) = leaving_branch(ops, cur, len) {
                     let want: Vec<Key> = ops[at].ins.get(1).and_then(|vn| key_of(vn, data)).into_iter().collect();
                     let (reads, feeding) = feeders(&ops[..at], want, data);
+                    if trace {
+                        let cond = ops[at].ins.get(1).map(|v| (v.space.as_ref().map_or("?", |s| s.get_name()), v.offset, v.size));
+                        eprintln!("[switch]   guard: leaving branch at {cur:#x} op {at}, condition {cond:?}, reads {reads:?}, feeding {feeding:?}");
+                    }
                     if let Some(n) = guard_cases(&[], &feeding, ops, at, data, max_entries, false) {
                         return Ok(n);
                     }
@@ -577,9 +601,17 @@ fn guard_limit(
             Some((branch, at, reads)) => {
                 let writes = ops.iter().filter_map(|op| op.out.as_ref().and_then(|vn| key_of(vn, data)));
                 let written: Vec<Key> = writes.filter(|w| reads.iter().any(|r| keys_overlap(*r, *w))).collect();
+                if trace {
+                    eprintln!("[switch]   guard: at {cur:#x} writes {:?} of the condition's reads {:?}", written, reads);
+                }
                 if !written.is_empty() {
                     let (_, feeding) = feeders(ops, written, data);
-                    return guard_cases(ops, &feeding, branch, *at, data, max_entries, false).ok_or(None);
+                    let n = guard_cases(ops, &feeding, branch, *at, data, max_entries, false);
+                    if trace {
+                        let codes: Vec<String> = ops.iter().map(|o| format!("{:?}", o.opcode)).collect();
+                        eprintln!("[switch]   guard: feeding ops {feeding:?} -> {n:?}; ops {codes:?}");
+                    }
+                    return n.ok_or(None);
                 }
             }
         }
@@ -721,7 +753,132 @@ fn guard_cases(
         };
         best = best.max(n);
     }
+    if best.is_none() {
+        // (kuna `crfieldguard`) A condition the flag evaluation could not
+        // follow: PowerPC's `cmplwi cr7, sel, 51; bgt cr7` packs `lt`, `gt`,
+        // `eq` into one byte with shifts and ORs and the branch unpacks a bit
+        // with a shift and a mask, and the other comparisons of the field are
+        // unknown when only one is forced. Run the guard concretely instead.
+        best = feeding.iter().filter_map(|&i| guard_cases_concrete(writer, i, branch, at, data, max_entries, entering)).max();
+    }
     usize::try_from(best?).ok()
+}
+
+/// [`guard_cases`] by running the check on sample selectors: the comparison
+/// at `i` names the selector and the constant `c`; the whole check — the
+/// writer's ops, then the branch's up to its `CBRANCH` — is evaluated with the
+/// selector at `c + 1`, at `c` and at `c - 1`, every comparison and bit
+/// operation computed, a flag nothing wrote tried both ways. A guard that
+/// branches away above `c` and not below it bounds the table at `c` or
+/// `c + 1`, by where `c` itself goes; one that branches below `c` and not above
+/// it is a lower bound, read as [`guard_cases`] reads it.
+fn guard_cases_concrete(
+    writer: &[FullOp],
+    i: usize,
+    branch: &[FullOp],
+    at: usize,
+    data: Option<&Rc<AddrSpace>>,
+    max_entries: usize,
+    entering: bool,
+) -> Option<u64> {
+    let ops = if writer.is_empty() { branch } else { writer };
+    let op = ops.get(i)?;
+    let signed = match op.opcode {
+        OpCode::CPUI_INT_LESS | OpCode::CPUI_INT_LESSEQUAL => false,
+        OpCode::CPUI_INT_SLESS | OpCode::CPUI_INT_SLESSEQUAL => true,
+        _ => return None,
+    };
+    let (Some(a), Some(b)) = (op.ins.first(), op.ins.get(1)) else { return None };
+    let (sel, c) = match (constant_in(&ops[..i], a, data), constant_in(&ops[..i], b, data)) {
+        (None, Some(c)) => (a, c),
+        (Some(c), None) => (b, c),
+        _ => return None,
+    };
+    if c == 0 {
+        return None;
+    }
+    // The selector register: the comparison's own operand, or the register a
+    // temporary was copied from in this instruction (`tmp = zext(r0)`).
+    let mut sel = sel.clone();
+    let mut sel_key = key_of(&sel, data)?;
+    for _ in 0..4 {
+        if matches!(sel_key, Key::Reg(..)) {
+            break;
+        }
+        let def = ops[..i].iter().rev().find(|op| op.out.as_ref().and_then(|o| key_of(o, data)) == Some(sel_key))?;
+        if !matches!(def.opcode, OpCode::CPUI_COPY | OpCode::CPUI_INT_ZEXT | OpCode::CPUI_INT_SEXT) {
+            return None;
+        }
+        sel = def.ins.first()?.clone();
+        sel_key = key_of(&sel, data)?;
+    }
+    if !matches!(sel_key, Key::Reg(..)) {
+        return None;
+    }
+    let width = sel.size;
+    let taken = |v: u64| -> Option<bool> {
+        let runs: Vec<Option<bool>> = [0u64, 1].iter().map(|&fill| condition_with(writer, branch, at, sel_key, v & mask(width), fill, data)).collect();
+        (runs[0] == runs[1]).then_some(runs[0]).flatten()
+    };
+    let above = taken(c.wrapping_add(1));
+    let at_c = taken(c);
+    let below = taken(c.wrapping_sub(1));
+    if std::env::var("KUNA_SWITCH_TRACE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+        let vn = |v: &VarnodeData| format!("{}:{:#x}:{}", v.space.as_ref().map_or("?", |s| s.get_name()), v.offset, v.size);
+        let show = |ops: &[FullOp]| -> Vec<String> {
+            ops.iter()
+                .map(|o| {
+                    let ins: Vec<String> = o.ins.iter().map(vn).collect();
+                    format!("{:?}({}) -> {}", o.opcode, ins.join(","), o.out.as_ref().map_or("-".into(), vn))
+                })
+                .collect()
+        };
+        eprintln!(
+            "[switch]   concrete guard: sel {sel_key:?} c {c:#x} width {width}: above {above:?} at_c {at_c:?} below {below:?}\n      writer {:?}\n      branch {:?}",
+            show(writer),
+            show(&branch[..=at])
+        );
+    }
+    // `entering`: the branch into the dispatch is taken for the in-range side.
+    let leaves_above = if entering { above == Some(false) && below == Some(true) } else { above == Some(true) && below == Some(false) };
+    let leaves_below = if entering { above == Some(true) && below == Some(false) } else { above == Some(false) && below == Some(true) };
+    let c_in_range = at_c == Some(entering);
+    if leaves_above {
+        if c_in_range { c.checked_add(1) } else { Some(c) }
+    } else if leaves_below && !signed && width < 8 {
+        let total = 1u64 << (8 * width);
+        total.checked_sub(if c_in_range { c } else { c.checked_add(1)? }).filter(|&n| n <= max_entries as u64)
+    } else {
+        None
+    }
+}
+
+/// The guard's condition with the selector register `sel` holding `v`: the
+/// writer's ops and then the branch's up to its `CBRANCH` at `at`, every op
+/// [`evaluate`] knows computed, a register nothing wrote read as `fill`.
+fn condition_with(
+    writer: &[FullOp],
+    branch: &[FullOp],
+    at: usize,
+    sel: Key,
+    v: u64,
+    fill: u64,
+    data: Option<&Rc<AddrSpace>>,
+) -> Option<bool> {
+    let mut env: Vec<(Key, u64)> = vec![(sel, v)];
+    for ops in [writer, &branch[..at]] {
+        for op in ops {
+            let Some(out) = op.out.as_ref() else { continue };
+            let Some(key) = key_of(out, data) else { continue };
+            let val = evaluate_arith(op, &env, Some(fill), data);
+            env.retain(|(k, _)| !keys_overlap(*k, key));
+            if let Some(v) = val {
+                env.push((key, v & mask(out.size)));
+            }
+        }
+    }
+    let cond = branch.get(at)?.ins.get(1)?;
+    known(cond, &env, Some(fill), data).map(|v| v != 0)
 }
 
 /// `vn`'s value when it is a constant, or a temporary `ops` copied one into
@@ -796,6 +953,45 @@ fn evaluate(op: &FullOp, env: &[(Key, u64)], fill: Option<u64>, data: Option<&Rc
         OpCode::CPUI_INT_XOR => get(0)? ^ get(1)?,
         OpCode::CPUI_INT_EQUAL => u64::from(get(0)? == get(1)?),
         OpCode::CPUI_INT_NOTEQUAL => u64::from(get(0)? != get(1)?),
+        _ => return None,
+    })
+}
+
+/// [`evaluate`] with the comparison, shift and arithmetic ops too, for the
+/// concrete run ([`condition_with`]) where the selector has a value: a PowerPC
+/// condition-register field is the comparisons packed with shifts and ORs and
+/// unpacked with a shift and a mask. [`condition_when`] keeps to [`evaluate`]:
+/// there the selector is unknown, and a comparison of it read as a flag's
+/// fill would decide the condition with a value nothing holds.
+fn evaluate_arith(op: &FullOp, env: &[(Key, u64)], fill: Option<u64>, data: Option<&Rc<AddrSpace>>) -> Option<u64> {
+    if let Some(v) = evaluate(op, env, fill, data) {
+        return Some(v);
+    }
+    let get = |i: usize| known(op.ins.get(i)?, env, fill, data);
+    let width = |i: usize| op.ins.get(i).map_or(8, |vn| vn.size);
+    let sext = |v: u64, w: u32| -> i64 {
+        if w >= 8 {
+            v as i64
+        } else {
+            let shift = 64 - 8 * w;
+            ((v << shift) as i64) >> shift
+        }
+    };
+    Some(match op.opcode {
+        OpCode::CPUI_INT_SEXT => sext(get(0)?, width(0)) as u64,
+        OpCode::CPUI_INT_LESS => u64::from(get(0)? < get(1)?),
+        OpCode::CPUI_INT_LESSEQUAL => u64::from(get(0)? <= get(1)?),
+        OpCode::CPUI_INT_SLESS => u64::from(sext(get(0)?, width(0)) < sext(get(1)?, width(1))),
+        OpCode::CPUI_INT_SLESSEQUAL => u64::from(sext(get(0)?, width(0)) <= sext(get(1)?, width(1))),
+        OpCode::CPUI_INT_LEFT => get(0)?.checked_shl(get(1)? as u32).unwrap_or(0),
+        OpCode::CPUI_INT_RIGHT => (get(0)? & mask(width(0))).checked_shr(get(1)? as u32).unwrap_or(0),
+        OpCode::CPUI_INT_SRIGHT => (sext(get(0)?, width(0)) >> get(1)?.min(63)) as u64,
+        OpCode::CPUI_INT_ADD => get(0)?.wrapping_add(get(1)?),
+        OpCode::CPUI_INT_SUB => get(0)?.wrapping_sub(get(1)?),
+        OpCode::CPUI_INT_MULT => get(0)?.wrapping_mul(get(1)?),
+        OpCode::CPUI_INT_NEGATE => !get(0)?,
+        OpCode::CPUI_INT_2COMP => get(0)?.wrapping_neg(),
+        OpCode::CPUI_SUBPIECE => get(0)? >> (8 * get(1)?.min(7)),
         _ => return None,
     })
 }

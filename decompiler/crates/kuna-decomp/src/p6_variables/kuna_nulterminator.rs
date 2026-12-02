@@ -32,7 +32,8 @@
 //! when all of these hold:
 //!
 //! 1. `cur` is open and unlocked, and its elements are one- or two-byte
-//!    integers (`char`, a UTF-16 code unit).
+//!    integers (`char`, a UTF-16 code unit) or untyped single bytes (the
+//!    `void *` pointee a `memcpy` or `memset` leaves).
 //! 2. `next` is a fixed, unlocked constant-COPY hint of exactly one element,
 //!    at a whole-element offset past `cur`'s start.  `next` is the hint the
 //!    open range would otherwise end at, so its slot is the element immediately
@@ -107,10 +108,14 @@ pub fn close_at_terminator(
     if cur.range_type != RangeType::Open || cur.is_type_lock() {
         return None;
     }
-    if !is_integer(cur.type_.get_metatype()) {
+    let align = cur.type_.get_align_size();
+    // Bytes of no type yet (the `void *` a `memcpy` or `memset` took the
+    // address as) are character-wide too: `memcpy(buf, src, 100); buf[99] = 0`
+    // keeps `buf` untyped until the terminator is laid out.
+    let untyped_bytes = cur.type_.get_metatype() == type_metatype::TYPE_UNKNOWN && align == 1;
+    if !is_integer(cur.type_.get_metatype()) && !untyped_bytes {
         return None;
     }
-    let align = cur.type_.get_align_size();
     if !is_character_width(align) {
         return None;
     }

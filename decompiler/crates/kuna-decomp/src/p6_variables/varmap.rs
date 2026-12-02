@@ -1825,12 +1825,37 @@ impl ScopeLocal {
         }
 
         crate::p6_variables::kuna_arrayextent::settle(state, &self.space, types);
+        let trace = std::env::var("KUNA_RESTRUCTURE_TRACE").is_ok_and(|v| v != "0" && !v.is_empty());
         let mut cur: RangeHint = state.next().clone();
         let mut cur_end = cur.sstart.wrapping_add(cur.size as int8);
         while state.get_next() {
             let next: RangeHint = state.next().clone();
             let next_end = next.sstart.wrapping_add(next.size as int8);
             let absorbing = state.absorbing_bases.binary_search(&cur.sstart).is_ok();
+            if trace {
+                let show = |h: &RangeHint| {
+                    format!(
+                        "{{{:#x} size {} {:?} flags {:#x} highind {} type {} ({:?}/{})}}",
+                        h.sstart,
+                        h.size,
+                        h.range_type,
+                        h.flags,
+                        h.highind,
+                        h.type_.get_name(),
+                        h.type_.get_metatype(),
+                        h.type_.get_size()
+                    )
+                };
+                eprintln!(
+                    "[restructure] cur {} end {:#x} next {} after {} absorbing {} terminator_store {}",
+                    show(&cur),
+                    cur_end,
+                    show(&next),
+                    state.peek_after_next().map_or("-".into(), show),
+                    absorbing,
+                    state.is_terminator_store(next.start, next.size)
+                );
+            }
             if next.sstart < cur.sstart.wrapping_add(cur.size as int8) {
                 // Do the ranges intersect — union them.
                 let was_open = cur.range_type == RangeType::Open;

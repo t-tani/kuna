@@ -1513,6 +1513,9 @@ fn descend(
             // THIS function: a case body is the dispatcher's own code. See
             // [`super::kuna_switchtable`].
             if c.flows.iter().all(|&t| Some(t) == skip) && c.flow.is_computed && c.flow.is_jump && !c.flow.is_call {
+                if std::env::var("KUNA_SWITCH_TRACE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+                    eprintln!("[switch] computed jump at {vma:#x}: pool {}", if pool.is_some() { "present" } else { "none" });
+                }
                 if let Some(p) = pool.as_ref() {
                     let a32 = a32_tables.as_ref().map_or_else(kuna_switchtable::TableRead::default, |tables| {
                         let decoded = |at: u64| st.decoded.contains(&at);

@@ -2888,6 +2888,11 @@ mod ancestor_state_flags {
     pub const SEEN_SOLID1: uint4 = 2;
     /// The Varnode is killed by a call on at least one MULTIEQUAL path.
     pub const SEEN_KILL: uint4 = 4;
+    /// (kuna `sharedcallsite`) A MULTIEQUAL path ended at a stack local no
+    /// instruction wrote: the slot is stale on that path.
+    pub const SEEN_STALE: uint4 = 8;
+    /// (kuna `sharedcallsite`) A MULTIEQUAL path reached a realistic source.
+    pub const SEEN_REAL: uint4 = 16;
 }
 
 impl AncestorState {
@@ -2917,6 +2922,18 @@ impl AncestorState {
     fn mark_kill(&mut self) {
         self.flags |= ancestor_state_flags::SEEN_KILL;
     }
+    fn mark_stale(&mut self) {
+        self.flags |= ancestor_state_flags::SEEN_STALE;
+    }
+    fn mark_real(&mut self) {
+        self.flags |= ancestor_state_flags::SEEN_REAL;
+    }
+    fn seen_stale(&self) -> bool {
+        (self.flags & ancestor_state_flags::SEEN_STALE) != 0
+    }
+    fn seen_real(&self) -> bool {
+        (self.flags & ancestor_state_flags::SEEN_REAL) != 0
+    }
     fn seen_solid(&self) -> bool {
         (self.flags & (ancestor_state_flags::SEEN_SOLID0 | ancestor_state_flags::SEEN_SOLID1)) != 0
     }
@@ -2933,6 +2950,10 @@ enum AncestorCmd {
     PopSolid,
     PopFail,
     PopFailKill,
+    /// (kuna `sharedcallsite`) The path ended at a stack slot nothing wrote on
+    /// it: a stale slot, which a MULTIEQUAL with a real path survives when the
+    /// trial is a stack argument (see [`AncestorRealistic::stack_trial`]).
+    PopFailStale,
 }
 
 /// Depth-first ancestor-realism analyzer for a parameter trial (C++
@@ -2956,6 +2977,17 @@ pub(crate) struct AncestorRealistic {
     trial_killed_by_call: bool,
     /// The op whose input the walk scores (a CALL or a RETURN).
     reader: Option<OpId>,
+    /// (kuna `sharedcallsite`) The trial is a stack argument slot. Two paths
+    /// that share one call instruction (gcc's cross-jumping: `sprintf(p, "%d %s
+    /// %s %s %s %d", …)` and `sprintf(p, "%d %s %s %s %d", …)` meeting at the
+    /// `jalr`) write different numbers of stack arguments before it, and the
+    /// slot the shorter path leaves alone reaches the call as a MULTIEQUAL of
+    /// the fresh store and the slot's stale content — an input no instruction
+    /// wrote. Upstream fails the whole walk on that path and the argument is
+    /// lost on both; here a stack trial whose MULTIEQUAL has a real path and
+    /// only stale failures is realistic: the store right before the call is
+    /// the argument, undefined on the other path.
+    stack_trial: bool,
     /// Accumulated trial mutations (the C++ mutates `trial` in place during the
     /// walk; collected here and applied by the caller after `execute`).
     set_ind_create_formed: bool,
@@ -2984,6 +3016,7 @@ impl AncestorRealistic {
             trial_size: 0,
             trial_killed_by_call: false,
             reader: None,
+            stack_trial: false,
             set_ind_create_formed: false,
             set_cond_exe_effect: false,
             input_fail_reader: None,
@@ -3079,20 +3112,55 @@ impl AncestorRealistic {
         if !written {
             let v = fd.vbank().get(state_vn);
             if v.map(|v| v.is_input()).unwrap_or(false) {
-                if self.forbids(fd, state_vn) {
-                    return AncestorCmd::PopFail;
-                }
-                if fd.vbank().get(state_vn).map(|v| v.is_unaffected()).unwrap_or(false) {
-                    return AncestorCmd::PopFail;
-                }
-                if fd.vbank().get(state_vn).map(|v| v.is_persist()).unwrap_or(false) {
+                let why = if self.forbids(fd, state_vn) {
+                    Some("forbidden input")
+                } else if fd.vbank().get(state_vn).map(|v| v.is_unaffected()).unwrap_or(false) {
+                    Some("unaffected input")
+                } else if fd.vbank().get(state_vn).map(|v| v.is_persist()).unwrap_or(false) {
                     return AncestorCmd::PopSuccess;
-                }
-                if !fd.vbank().get(state_vn).map(|v| v.is_direct_write()).unwrap_or(false) {
+                } else if !fd.vbank().get(state_vn).map(|v| v.is_direct_write()).unwrap_or(false) {
                     self.input_fail_reader = Some(state.op);
                     if self.collect_inputs {
                         self.collected.push((state.op, state_vn));
                         return AncestorCmd::PopSuccess;
+                    }
+                    // (kuna `sharedcallsite`) A stack slot nothing wrote, met while
+                    // scoring a stack trial: stale on this path, not unrealistic.
+                    let stale_stack = self.stack_trial
+                        && fd.vbank().get(state_vn).is_some_and(|v| v.get_space().get_type() == spacetype::IPTR_SPACEBASE);
+                    if stale_stack {
+                        return AncestorCmd::PopFailStale;
+                    }
+                    Some("input not directly written")
+                } else {
+                    None
+                };
+                if let Some(why) = why {
+                    // (kuna) `KUNA_STACKTRIAL_TRACE=1`: which input ended the walk.
+                    if std::env::var("KUNA_STACKTRIAL_TRACE").is_ok_and(|v| v != "0" && !v.is_empty()) {
+                        if let Some(v) = fd.vbank().get(state_vn) {
+                            let at = fd.obank().get(state.op).map(|o| o.get_addr().get_offset()).unwrap_or(0);
+                            let path: Vec<String> = self
+                                .state_stack
+                                .iter()
+                                .map(|st| {
+                                    let o = fd.obank().get(st.op);
+                                    format!(
+                                        "{:?}@{:#x}[{}]",
+                                        o.map(|o| o.code()),
+                                        o.map(|o| o.get_addr().get_offset()).unwrap_or(0),
+                                        st.slot
+                                    )
+                                })
+                                .collect();
+                            eprintln!(
+                                "[stacktrial]   ancestor fails at {}:{:#x}:{} read by op {at:#x}: {why}; path {}",
+                                v.get_space().get_name(),
+                                v.get_offset(),
+                                v.get_size(),
+                                path.join(" <- ")
+                            );
+                        }
                     }
                     return AncestorCmd::PopFail;
                 }
@@ -3333,10 +3401,24 @@ impl AncestorRealistic {
                 self.state_stack[prev].mark_solid(slot);
             } else if pop_command == AncestorCmd::PopFailKill {
                 self.state_stack[prev].mark_kill();
+            } else if pop_command == AncestorCmd::PopFailStale {
+                self.state_stack[prev].mark_stale();
+            }
+            if matches!(pop_command, AncestorCmd::PopSuccess | AncestorCmd::PopSolid) {
+                self.state_stack[prev].mark_real();
             }
             self.state_stack[top].slot += 1;
             let ninput = fd.obank().get(self.state_stack[top].op).map(|o| o.num_input()).unwrap_or(0);
             if self.state_stack[top].slot == ninput {
+                // (kuna `sharedcallsite`) Stale on some paths, real on another:
+                // the argument is the fresh store's; stale on every path: a
+                // stale slot, which pops as one.
+                if self.state_stack[prev].seen_stale() {
+                    let real = self.state_stack[prev].seen_real() || self.state_stack[prev].seen_solid();
+                    self.multi_depth -= 1;
+                    self.state_stack.pop();
+                    return if real { AncestorCmd::PopSuccess } else { AncestorCmd::PopFailStale };
+                }
                 if self.state_stack[prev].seen_solid() {
                     pop_command = AncestorCmd::PopSuccess;
                     if self.state_stack[prev].seen_kill() {
@@ -3388,6 +3470,12 @@ impl AncestorRealistic {
         self.trial_size = trial_size;
         self.trial_killed_by_call = trial_killed_by_call;
         self.reader = Some(op);
+        self.stack_trial = fd
+            .obank()
+            .get(op)
+            .and_then(|o| o.get_in(slot))
+            .and_then(|v| fd.vbank().get(v))
+            .is_some_and(|v| v.get_space().get_type() == spacetype::IPTR_SPACEBASE);
         self.marked_vn.clear();
         self.state_stack.clear();
         self.multi_depth = 0;

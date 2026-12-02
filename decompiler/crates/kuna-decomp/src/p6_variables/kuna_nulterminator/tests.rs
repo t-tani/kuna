@@ -139,6 +139,23 @@ fn any_non_terminator_write_poisons_the_slot_in_either_order() {
 }
 
 #[test]
+fn an_untyped_byte_array_closes_at_its_zero_like_a_char_array() {
+    let mut st = state();
+    st.note_terminator_store(0x6f, 1, true);
+    let bytes = open_array(0x30, base(1, type_metatype::TYPE_UNKNOWN));
+    let closed = close_at_terminator(&bytes, &zero_store(0x6f, 1), Some(&fixed(0x70, 8)), &st)
+        .expect("the void * pointee a memcpy leaves is bytes, and its terminator ends it");
+    assert_eq!(closed.size, 0x40);
+    let wide_unknown = open_array(0x30, base(2, type_metatype::TYPE_UNKNOWN));
+    let mut wide_st = state();
+    wide_st.note_terminator_store(0x6e, 2, true);
+    assert!(
+        close_at_terminator(&wide_unknown, &zero_store(0x6e, 2), Some(&fixed(0x70, 8)), &wide_st).is_none(),
+        "only single untyped bytes are character-wide"
+    );
+}
+
+#[test]
 fn another_hint_over_the_slot_disqualifies_it() {
     let mut st = state();
     st.note_terminator_store(0x6f, 1, true);
@@ -197,9 +214,7 @@ fn only_an_open_unlocked_integer_array_is_terminated() {
     locked.flags = TYPELOCK;
     assert!(close_at_terminator(&locked, &next, Some(&after), &st).is_none());
 
-    let unknown = open_array(0x30, base(1, type_metatype::TYPE_UNKNOWN));
-    assert!(close_at_terminator(&unknown, &next, Some(&after), &st).is_none());
-
+    // Untyped single bytes qualify (an_untyped_byte_array_closes_at_its_zero_like_a_char_array); flags do not.
     let flags = open_array(0x30, base(1, type_metatype::TYPE_BOOL));
     assert!(close_at_terminator(&flags, &next, Some(&after), &st).is_none());
 }
