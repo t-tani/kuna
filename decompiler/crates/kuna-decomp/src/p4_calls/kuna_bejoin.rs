@@ -2593,7 +2593,7 @@ pub fn is_exception_table(name: &str) -> bool {
 #[path = "kuna_bejoin/evidence.rs"]
 mod evidence;
 
-pub(crate) use evidence::{build_high_read, missed_proven as wide_callee_missed, seed as seed_wide_returns, wide_pair, WideCache, WidePair, WideView};
+pub(crate) use evidence::{build_high_read, missed_proven as wide_callee_missed, mips_prologue_gp, seed as seed_wide_returns, wide_pair, WideCache, WidePair, WideView};
 
 #[cfg(test)]
 #[path = "kuna_bejoin/tests.rs"]

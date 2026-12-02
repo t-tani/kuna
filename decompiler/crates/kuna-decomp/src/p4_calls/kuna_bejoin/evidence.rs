@@ -105,6 +105,8 @@ use crate::funcdata::Funcdata;
 #[path = "callers.rs"]
 mod callers;
 
+pub(crate) use callers::mips_gp as mips_prologue_gp;
+
 /// How many paths one walk follows before it gives up.
 const MAX_PATHS: usize = 64;
 

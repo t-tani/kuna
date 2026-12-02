@@ -120,6 +120,25 @@ fn memcpy_and_printf_calls_keep_their_continuations() {
         "a variadic import must not take the saved gp slot as an argument: {main}");
 }
 
+/// `gpsave_varargs_mipsel_O1`: `rep` and `cursor` fill the outgoing-argument
+/// area with four stack arguments for `sprintf`'s six conversions, and the
+/// prologue's `sw gp, 0x20(sp)` sits right above them, reloaded after each
+/// call. The slot scores inactive and upstream keeps a short trailing chain
+/// of inactive trials as parameters, so the calls printed a ninth argument,
+/// the folded `gp` constant (`kuna_picbasesave`).
+#[test]
+fn the_gp_save_slot_above_a_full_argument_area_is_not_a_vararg() {
+    let path = common::fixture("gpsave_varargs_mipsel_O1");
+    let (out, err, rc) = common::run_kuna(&["decompile-all", &path, "--json"]);
+    assert_eq!(rc, 0, "{err}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    for (address, last) in [(0x400670u64, "a0,a1,a2,a3,a4,a0)"), (0x4006f0, "a1,a2,a3,a4,a5,a1)")] {
+        let code = body(&doc, address);
+        let call = code.lines().find(|l| l.contains("sprintf(")).unwrap_or_else(|| panic!("no sprintf in {code}"));
+        assert!(call.contains(last) && !call.contains("0x40a010"), "the gp save slot taken as an argument: {call}");
+    }
+}
+
 #[test]
 fn n32_lazy_stubs_end_at_their_resolver_and_name_their_imports() {
     let manifest = manifest();

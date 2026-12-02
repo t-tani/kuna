@@ -57,6 +57,7 @@ pub mod kuna_varargtail; // (kuna) a recovered parameter that only feeds a varia
 pub mod kuna_calleearity; // (kuna) one callee, one argument list across its call sites
 pub mod kuna_dynstackargs; // (kuna) the stack arguments of a call a runtime-sized stack reaches
 pub mod kuna_freshstackarg; // (kuna) a stack slot written before an intervening call is not this call's argument
+pub mod kuna_picbasesave; // (kuna) the slot the PIC base register is saved in and reloaded from is not a trailing argument
 pub mod kuna_calleearityfwd; // (kuna) reconcile against a sibling call that finalizes later
 pub mod kuna_calleearitybody; // (kuna) recover a lone call's argument list from the callee's own body
 pub mod kuna_calleearitycut; // (kuna) accept that run when the callee decode is cut before a dead boundary

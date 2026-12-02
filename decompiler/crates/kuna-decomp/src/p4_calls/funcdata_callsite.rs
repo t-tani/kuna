@@ -221,7 +221,14 @@ pub fn check_input_trial_use(
                         data.get_call_specs(idx).active_input().get_trial(i).clone();
                     let only = data.ancestor_op_use(maxancestor, vn, op, &mut trial, 0, 0);
                     *data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i) = trial;
-                    if only && stack_convention && !crate::p4_calls::kuna_freshstackarg::fresh_for(data, op, vn) {
+                    if crate::p4_calls::kuna_picbasesave::saves_pic_base(data, op, vn) {
+                        // (kuna `picbasesave`) The slot is read back into the
+                        // PIC base register after the call: the function's
+                        // `gp` save, which a call filling the argument area
+                        // would otherwise take as one trailing argument more.
+                        note_trial(data, op, trial_start, "no-use: the PIC base register's save slot");
+                        data.get_call_specs_mut(idx).get_active_input().get_trial_mut(i).mark_no_use();
+                    } else if only && stack_convention && !crate::p4_calls::kuna_freshstackarg::fresh_for(data, op, vn) {
                         // (kuna `freshstackarg`) The write reaches the call
                         // unread, but an earlier call took the slot as its own
                         // argument: a stale push, not this call's. Decided where

@@ -328,7 +328,7 @@ fn mips_writes(w: u32, r: u32) -> bool {
 /// is what the prologue writes to `$gp`, or else the first sum of a literal
 /// and `$t9` (`lui $28,%hi(_gp_disp); addiu $28,$28,%lo(_gp_disp);
 /// addu $28,$28,$25`, or clang's `addu $17,$2,$25`).
-fn mips_gp(entry: u64, words: &[u32]) -> Option<(u32, Vec<u32>)> {
+pub(crate) fn mips_gp(entry: u64, words: &[u32]) -> Option<(u32, Vec<u32>)> {
     let mut regs: [Option<u32>; 32] = [None; 32];
     regs[0] = Some(0);
     regs[25] = Some(entry as u32);
