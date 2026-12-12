@@ -3821,8 +3821,8 @@ impl PrintC {
                 decls.iter().map(|(_, name)| name.as_str()),
                 occupied.iter().map(String::as_str),
             );
-            let globals = fd.get_arch().global_name_scope();
-            let taken = |name: &str| globals.as_ref().is_some_and(|g| g.has_symbol_name(name));
+            let globals = crate::kuna_globalrefs::referenced_names(fd);
+            let taken = |name: &str| globals.contains(name);
             for (high, name) in &mut decls {
                 let unique = names.unique_with(name, &taken);
                 if unique != *name {
@@ -9223,8 +9223,8 @@ impl PrintC {
         let mut names = crate::kuna_dedupvardecls::DeclNameUniquifier::new(
             std::iter::empty::<&str>(), occupied.iter().map(String::as_str),
         );
-        let globals = fd.get_arch().global_name_scope();
-        let taken = |name: &str| globals.as_ref().is_some_and(|g| g.has_symbol_name(name));
+        let globals = crate::kuna_globalrefs::referenced_names(fd);
+        let taken = |name: &str| globals.contains(name);
         for input in inputs {
             let parameter = self.signature_param_names.get(&input.slot).cloned()
                 .expect("indirect input alias requires an emitted parameter");
