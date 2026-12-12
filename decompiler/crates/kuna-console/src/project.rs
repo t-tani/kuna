@@ -557,11 +557,14 @@ pub struct PassMode {
     pub render: bool,
     /// Decompile against frozen stores.
     pub frozen: bool,
+    /// With `frozen`: the settling sweep between the two passes, in which
+    /// `structsynth` still mints (see [`kuna_decomp::kuna_frozen`]).
+    pub settle: bool,
 }
 
 impl Default for PassMode {
     fn default() -> Self {
-        PassMode { render: true, frozen: false }
+        PassMode { render: true, frozen: false, settle: false }
     }
 }
 
@@ -579,6 +582,10 @@ pub fn decompile_pulled_observed(
 ) {
     crate::kuna_callwide::prepare(prog);
     let was_frozen = std::mem::replace(&mut prog.arch_mut().kuna_frozen, mode.frozen);
+    let was_settling = std::mem::replace(&mut prog.arch_mut().kuna_settle, mode.frozen && mode.settle);
+    if mode.frozen {
+        kuna_decomp::kuna_frozen::prepare(prog.arch_mut());
+    }
     let park = opts.park_recovered_proto && !mode.frozen;
     let DecompileOptions {
         no_vars,
@@ -1183,6 +1190,7 @@ pub fn decompile_pulled_observed(
         prog.arch_mut().print_mut().options.set_struct_defs(true);
     }
     prog.arch_mut().kuna_frozen = was_frozen;
+    prog.arch_mut().kuna_settle = was_settling;
 }
 
 /// (kuna `protoorder`) Is the park/decline trace on (`KUNA_PROTOORDER_TRACE=1`)?

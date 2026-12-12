@@ -18,8 +18,19 @@
 //! * the decoder's context commits are journalled and rolled back when the
 //!   function is done ([`begin_drive`] / [`end_drive`]), so a function decodes
 //!   under the context the load left plus its own flow, whichever functions
-//!   were decoded before it;
+//!   were decoded before it -- what the engine paints once per image at its
+//!   first decode is painted before the first journal opens ([`prepare`]);
 //! * a return-type refusal lasts for the function's own drives only.
+//!
+//! Between the two passes a driver may run a **settling sweep**
+//! ([`Architecture::kuna_settle`](crate::architecture::Architecture)): frozen in
+//! every respect but one, `structsynth` mints. A function measures its records
+//! against the statements it can read, and the first pass decompiled it when
+//! only the functions before it had parked theirs; against the finished
+//! statements it can measure a layout no structure of the first pass answers,
+//! and the frozen pass would leave that base untyped. The sweep decompiles
+//! against the finished statements and mints what is missing, so the frozen
+//! pass finds a structure for every layout the sweep measured.
 //!
 //! What the render read from the frozen state is its dependency set: a later
 //! run whose state agrees on those keys renders the same function the same way.
@@ -75,6 +86,16 @@ pub fn take_reads(arch: &Architecture) -> ReadLog {
 pub fn clear_analysis_warnings(arch: &mut Architecture, entry: &kuna_base::address::Address) {
     use crate::architecture::comment_type::{warning, warningheader};
     arch.commentdb.retain_comments(|c| c.func_addr != *entry || c.tp & (warning | warningheader) == 0);
+}
+
+/// Before the first frozen drive: do now what the engine otherwise leaves to
+/// the first function it decodes and never repeats -- the image-wide context
+/// paints ([`crate::kuna_mipsunaligned::paint`]). Written inside a drive's
+/// journal, such a paint is undone with the function's own commits while its
+/// once-flag stays set: the first function a process renders would decode
+/// under it and every later one without it.
+pub fn prepare(arch: &mut Architecture) {
+    crate::kuna_mipsunaligned::paint(arch);
 }
 
 /// Start one function's frozen decompile: journal the decoder's context writes.

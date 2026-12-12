@@ -1234,7 +1234,7 @@ fn answer(
 ) -> Option<Rc<Datatype>> {
     let arch = data.get_arch();
     crate::kuna_frozen::read_structs(&arch.kuna_reads);
-    if arch.kuna_frozen {
+    if arch.kuna_frozen && !arch.kuna_settle {
         return ledger::lookup(types, &fields, size, unclaimed, selfs);
     }
     match &arch.struct_synth_shard {

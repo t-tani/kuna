@@ -428,6 +428,10 @@ pub struct Architecture {
     /// are frozen: a decompile reads them and writes none. Driver state, set
     /// around a render pass ([`crate::kuna_frozen`]).
     pub kuna_frozen: bool,
+    /// (kuna `frozen`) The settling sweep: frozen, except that `structsynth`
+    /// may mint the structure a measured layout has none for
+    /// ([`crate::kuna_frozen`]).
+    pub kuna_settle: bool,
     /// (kuna `frozen`) What the function being decompiled read from the frozen
     /// state beyond its own callees and globals; the driver takes it per function.
     pub kuna_reads: crate::kuna_frozen::ReadLogHandle,
@@ -2519,6 +2523,7 @@ impl Architecture {
             kuna_float_scan_batch: false,
             kuna_settle_caller_reads: false,
             kuna_frozen: false,
+            kuna_settle: false,
             kuna_reads: Default::default(),
             kuna_call_returns: Vec::new(),
             bool_byte: true, // (kuna) option boolbyte; reset_defaults sets the shipped default
@@ -3887,6 +3892,7 @@ impl Architecture {
         ctx.struct_synth = self.struct_synth; // (kuna) structsynth
         ctx.struct_synth_shard = self.struct_synth_shard.clone();
         ctx.kuna_frozen = self.kuna_frozen; // (kuna) frozen
+        ctx.kuna_settle = self.kuna_settle;
         ctx.kuna_reads = Rc::clone(&self.kuna_reads);
         ctx.struct_merge = self.struct_merge; // (kuna) structmerge
         ctx.struct_headless = self.struct_headless; // (kuna) structheadless
