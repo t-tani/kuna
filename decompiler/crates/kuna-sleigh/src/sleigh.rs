@@ -1535,6 +1535,9 @@ pub struct Sleigh {
     /// The context commits of the most recent `one_instruction`.
     last_commits: RefCell<Vec<ContextCommitRecord>>,
     context_queries: std::cell::Cell<u64>,
+    /// (kuna `frozen`) The context cache saved by each open
+    /// [`Translate::begin_context_journal`], innermost last.
+    journal_caches: RefCell<Vec<ContextCache>>,
 }
 
 /// C++ `Sleigh::initialize`'s decode of the `.sla` bytes into `base`.
@@ -1639,6 +1642,7 @@ impl Sleigh {
             primitive_operands: OnceCell::new(),
             last_commits: RefCell::new(Vec::new()),
             context_queries: std::cell::Cell::new(0),
+            journal_caches: RefCell::new(Vec::new()),
         }
     }
 
@@ -2717,6 +2721,15 @@ impl Translate for Sleigh {
             &self.context_db,
             &self.cache,
         ))
+    }
+    fn begin_context_journal(&self) {
+        self.journal_caches.borrow_mut().push(self.cache.borrow().clone());
+        self.context_db.borrow_mut().begin_decode_context();
+    }
+    fn rollback_context_journal(&self) {
+        let saved = self.journal_caches.borrow_mut().pop().expect("an open context journal");
+        self.context_db.borrow_mut().rollback_decode_context();
+        self.cache.replace(saved);
     }
     fn set_context_write_mask(&self, word: usize, mask: u32) -> u32 {
         self.cache.borrow_mut().set_write_mask(word, mask)

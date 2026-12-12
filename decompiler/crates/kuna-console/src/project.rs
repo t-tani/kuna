@@ -538,7 +538,48 @@ pub fn decompile_pulled(
     next: &mut dyn FnMut() -> Option<FunctionEntry>,
     sink: &mut dyn FnMut(FuncResult),
 ) {
+    decompile_pulled_observed(prog, opts, PassMode::default(), next, sink, &mut |_, _, _| {});
+}
+
+/// (kuna `frozen`) How one pass of a two-pass driver treats each function.
+///
+/// The default is the one-pass batch every other surface runs: decompile,
+/// park for the callers that follow, render. A driver that wants every
+/// function decided against the same statements runs a first pass that only
+/// parks (`render: false`) and a second that renders with the stores frozen
+/// (`frozen: true`, see [`kuna_decomp::kuna_frozen`]): it parks nothing
+/// whatever [`DecompileOptions::park_recovered_proto`] says, and a function's
+/// result does not depend on which functions the pass decompiled before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassMode {
+    /// Render the C and extract the records. Without it a successful result
+    /// carries neither `code` nor `error`.
+    pub render: bool,
+    /// Decompile against frozen stores.
+    pub frozen: bool,
+}
+
+impl Default for PassMode {
+    fn default() -> Self {
+        PassMode { render: true, frozen: false }
+    }
+}
+
+/// [`decompile_pulled`] under a [`PassMode`], handing `observe` the `Funcdata`
+/// of every function that decompiled, after its result is built and before
+/// `sink` takes that result: the IR the batch otherwise drops, for a driver
+/// that reads more off it than the result carries.
+pub fn decompile_pulled_observed(
+    prog: &mut ConsoleProgram,
+    opts: &DecompileOptions,
+    mode: PassMode,
+    next: &mut dyn FnMut() -> Option<FunctionEntry>,
+    sink: &mut dyn FnMut(FuncResult),
+    observe: &mut dyn FnMut(&mut ConsoleProgram, &FuncResult, Funcdata),
+) {
     crate::kuna_callwide::prepare(prog);
+    let was_frozen = std::mem::replace(&mut prog.arch_mut().kuna_frozen, mode.frozen);
+    let park = opts.park_recovered_proto && !mode.frozen;
     let DecompileOptions {
         no_vars,
         want_proto,
@@ -549,7 +590,9 @@ pub fn decompile_pulled(
         want_pointer_arguments,
         ..
     } = *opts;
-    prog.arch_mut().kuna_float_scan_batch = !single_target;
+    // A frozen pass scans as a batch whatever its target count: one function
+    // rendered from a snapshot must see the globals the whole run saw.
+    prog.arch_mut().kuna_float_scan_batch = !single_target || mode.frozen;
     // (kuna `structdefs`) A project export's bodies do NOT carry the
     // type-definition preamble: they `#include` the generated header, and
     // `build_header` renders every one of those definitions into it from the
@@ -742,6 +785,13 @@ pub fn decompile_pulled(
         flow_ovr.extend(seed.flow_overrides.iter().cloned());
         let replay = crate::assertions::has_symbol_scoped(prog, &name, single_target);
         prog.arch_mut().kuna_record_names = replay;
+        // (kuna `frozen`) What this function's drives write for themselves --
+        // the decoder's context commits, a return type it refuses -- ends with
+        // them.
+        let refused = mode.frozen.then(|| {
+            kuna_decomp::kuna_frozen::begin_drive(prog.arch());
+            prog.arch().kuna_callret_refused.clone()
+        });
         let step = crate::decompile_step::decompile_one(
             prog.arch_mut(),
             &name,
@@ -804,6 +854,10 @@ pub fn decompile_pulled(
             }
             other => other,
         };
+        if let Some(refused) = refused {
+            kuna_decomp::kuna_frozen::end_drive(prog.arch());
+            prog.arch_mut().kuna_callret_refused = refused;
+        }
         match result {
             Ok(mut fd) => {
                 // (kuna `--assert`) The flow overrides the follower REFUSED are only
@@ -833,16 +887,16 @@ pub fn decompile_pulled(
                 // already decompiled. Containing it here honors the per-function
                 // isolation contract (one bad function → one `error` record).
                 // (kuna `narrowargs callers`) Record what this function passes at each call.
-                if prog.arch().kuna_callerargs.recording {
+                if !mode.frozen && prog.arch().kuna_callerargs.recording {
                     kuna_decomp::kuna_callerargs::record(prog.arch_mut(), &park_entry, &fd);
                 }
                 // (kuna `calleereginputs custom`) Record what this function read on
                 // entry and the calls it printed, for the two-sided decision.
-                if kuna_decomp::kuna_calleereginputs::custom_applies(prog.arch()) {
+                if !mode.frozen && kuna_decomp::kuna_calleereginputs::custom_applies(prog.arch()) {
                     kuna_decomp::kuna_calleereginputs::record(prog.arch_mut(), &park_entry, &fd);
                 }
                 // (kuna `protoorder`) State what this function's recovery found for its callers.
-                if opts.park_recovered_proto {
+                if park {
                     let mode = prog.arch().protoorder;
                     let outcome = kuna_decomp::kuna_protoorder::park_recovered(
                         prog.arch_mut(),
@@ -867,7 +921,7 @@ pub fn decompile_pulled(
                     }
                 }
                 // (kuna `callrettype`) State what this function returns for its callers.
-                if opts.park_recovered_proto {
+                if park {
                     kuna_decomp::kuna_callrettype::record(prog.arch_mut(), &park_entry, &fd);
                     // (kuna `narrowret`) And the narrow value it returns zero-extended.
                     kuna_decomp::kuna_narrowret::record(prog.arch_mut(), &park_entry, &fd);
@@ -879,16 +933,50 @@ pub fn decompile_pulled(
                     kuna_decomp::kuna_gottailcall::record(prog.arch_mut(), &park_entry, &fd);
                 }
                 // (kuna `calleevote`) Record what this function passes at each call.
-                if prog.arch().kuna_calleevote.recording {
+                if !mode.frozen && prog.arch().kuna_calleevote.recording {
                     kuna_decomp::kuna_calleevote::record(prog.arch_mut(), &park_entry, &mut fd);
                 }
                 // (kuna `callbacktype`) Record every constant it hands to a
                 // declared callback slot.
-                if prog.arch().kuna_callbacktype.recording {
+                if !mode.frozen && prog.arch().kuna_callbacktype.recording {
                     kuna_decomp::kuna_callbacktype::record(prog.arch_mut(), &park_entry, &fd);
                 }
                 // (kuna `elemptr`) Record what this function said about each global.
-                kuna_decomp::kuna_elemptr::record(prog.arch_mut(), &fd);
+                if !mode.frozen {
+                    kuna_decomp::kuna_elemptr::record(prog.arch_mut(), &fd);
+                }
+                // (kuna `frozen`) A pass that only parks is done with the function.
+                if !mode.render {
+                    let bare = FuncResult {
+                        code: None,
+                        name,
+                        address,
+                        byte_address,
+                        size: size as i64,
+                        error: None,
+                        proto: None,
+                        emitted_c_name: None,
+                        call_declarations: Vec::new(),
+                        callwide_prototypes: Vec::new(),
+                        variables: Vec::new(),
+                        types: Vec::new(),
+                        stack_objects: Vec::new(),
+                        globals: Vec::new(),
+                        field_calls: Vec::new(),
+                        line_mappings: Vec::new(),
+                        aliases,
+                        object_location,
+                        callee_hints: Vec::new(),
+                        ranges: Vec::new(),
+                        synth: None,
+                        pointerargs: None,
+                        warnings: Vec::new(),
+                        detail: None,
+                    };
+                    observe(prog, &bare, fd);
+                    sink(bare);
+                    continue;
+                }
                 let original_display = fd.get_display_name().to_string();
                 if header_carries_types {
                     if let Some(display) = crate::kuna_projectfunctionnames::display(prog.arch(), &fd) {
@@ -1005,7 +1093,7 @@ pub fn decompile_pulled(
                     {
                         kuna_decomp::kuna_unitcalls::unknown_stub_params(&mut proto, &mut code);
                     }
-                    sink(FuncResult {
+                    let landed = FuncResult {
                         name,
                         address,
                         byte_address,
@@ -1030,7 +1118,9 @@ pub fn decompile_pulled(
                         pointerargs,
                         warnings,
                         detail,
-                    })
+                    };
+                    observe(prog, &landed, fd);
+                    sink(landed);
                     }
                     Err(error) => sink(FuncResult {
                         name,
@@ -1092,6 +1182,7 @@ pub fn decompile_pulled(
     if header_carries_types && preamble {
         prog.arch_mut().print_mut().options.set_struct_defs(true);
     }
+    prog.arch_mut().kuna_frozen = was_frozen;
 }
 
 /// (kuna `protoorder`) Is the park/decline trace on (`KUNA_PROTOORDER_TRACE=1`)?

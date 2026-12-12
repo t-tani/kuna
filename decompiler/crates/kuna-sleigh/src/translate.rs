@@ -437,6 +437,17 @@ pub trait Translate: RegisterLookup {
         None
     }
 
+    /// (kuna `frozen`) Start an undo journal for decoder context commits, as
+    /// [`Self::decode_context_scope`] does, but ended by a call rather than a
+    /// borrow: a driver that needs the engine mutably between the two (a whole
+    /// function's decompile) cannot hold a scope. Journals nest. Stateless
+    /// translators have nothing to journal.
+    fn begin_context_journal(&self) {}
+
+    /// (kuna `frozen`) Undo the innermost journal [`Self::begin_context_journal`]
+    /// started: every context value and split the decode committed since.
+    fn rollback_context_journal(&self) {}
+
     /// Replace the writable bits in one context word for translation commits,
     /// returning the previous mask so a temporary restriction can be restored.
     fn set_context_write_mask(&self, _word: usize, _mask: u32) -> u32 {

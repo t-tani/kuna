@@ -546,6 +546,24 @@ pub(super) fn lookup_window(size: int4) -> std::ops::RangeInclusive<i64> {
     lo..=lo.saturating_mul(growth).saturating_mul(growth)
 }
 
+/// (kuna `frozen`) The held `struct_N` that answers for this layout, minting
+/// none: the lookup half of [`lookup_or_mint`], for a pass whose ledger is
+/// frozen. A layout nothing held answers has no structure.
+pub(crate) fn lookup(
+    types: &dyn TypeFactory,
+    fields: &[TypeField],
+    size: int4,
+    unclaimed: &[(int4, int4)],
+    selfs: &[int4],
+) -> Option<Rc<Datatype>> {
+    let want = layout_of_fields(fields, size, selfs);
+    let (held, _) = entries(types, lookup_window(size));
+    let layouts: Vec<&Layout> = held.iter().map(|e| &e.layout).collect();
+    let own: Vec<Member> = fields.iter().map(|f| Member::of_with(f, selfs)).collect();
+    let fits = |i: usize| unclaimed.is_empty() || keeps_unclaimed(&members_of(&held[i].ct), &own, unclaimed);
+    best_of(&layouts, &want, fits).map(|i| Rc::clone(&held[i].ct))
+}
+
 /// Find or mint the program-wide `struct_N` for this layout.
 ///
 /// `unclaimed` is the `(offset, width)` of every access the reader made without

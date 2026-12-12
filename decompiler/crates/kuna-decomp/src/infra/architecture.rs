@@ -424,6 +424,13 @@ pub struct Architecture {
     pub kuna_float_scan_batch: bool,
     /// The callee-first driver settles return values from its decompiled callers.
     pub kuna_settle_caller_reads: bool,
+    /// (kuna `frozen`) The stores one function's decompile leaves for another's
+    /// are frozen: a decompile reads them and writes none. Driver state, set
+    /// around a render pass ([`crate::kuna_frozen`]).
+    pub kuna_frozen: bool,
+    /// (kuna `frozen`) What the function being decompiled read from the frozen
+    /// state beyond its own callees and globals; the driver takes it per function.
+    pub kuna_reads: crate::kuna_frozen::ReadLogHandle,
     /// (kuna `callerreads`) Every direct call the Listing walked, as `(callee
     /// entry, address the call returns to)`, sorted. Empty without the Listing.
     pub kuna_call_returns: Vec<(u64, u64)>,
@@ -1420,6 +1427,13 @@ pub struct Architecture {
     pub kuna_callee_forward_cache: std::collections::HashMap<
         (int4, uintb),
         std::rc::Rc<crate::kuna_calleedeadarg::ForwardTransfer>,
+    >,
+    /// (kuna `frozen`) The functions each [`Self::kuna_callee_forward_cache`]
+    /// entry's walk asked about, so a caller answered from the cache is logged
+    /// as having read them too ([`crate::kuna_frozen`]).
+    pub kuna_callee_forward_reads: std::collections::HashMap<
+        (int4, uintb),
+        std::rc::Rc<std::collections::BTreeSet<u64>>,
     >,
     /// (kuna `protoorder types`) The recovered parameter types each callee stated
     /// for the callers decompiled after it, keyed by `(space index, entry
@@ -2487,6 +2501,8 @@ impl Architecture {
             kuna_float_globals: None,
             kuna_float_scan_batch: false,
             kuna_settle_caller_reads: false,
+            kuna_frozen: false,
+            kuna_reads: Default::default(),
             kuna_call_returns: Vec::new(),
             bool_byte: true, // (kuna) option boolbyte; reset_defaults sets the shipped default
             arm_constant_shift: crate::p9_emit::kuna_armconstantshift::ConstShiftMode::Off,
@@ -2698,6 +2714,7 @@ impl Architecture {
             kuna_callee_memory_cache: std::collections::HashMap::new(),
             kuna_swift_self_first_cache: std::collections::HashMap::new(),
             kuna_callee_forward_cache: std::collections::HashMap::new(),
+            kuna_callee_forward_reads: std::collections::HashMap::new(),
             kuna_protoorder_types: std::collections::HashMap::new(),
             kuna_tail_callee_batch: false,
             kuna_vfp_variadic: RefCell::new(None),
@@ -3849,6 +3866,8 @@ impl Architecture {
         ); // (kuna) pebnames
         ctx.struct_synth = self.struct_synth; // (kuna) structsynth
         ctx.struct_synth_shard = self.struct_synth_shard.clone();
+        ctx.kuna_frozen = self.kuna_frozen; // (kuna) frozen
+        ctx.kuna_reads = Rc::clone(&self.kuna_reads);
         ctx.struct_merge = self.struct_merge; // (kuna) structmerge
         ctx.struct_headless = self.struct_headless; // (kuna) structheadless
         ctx.field_type = self.field_type; // (kuna) fieldtype

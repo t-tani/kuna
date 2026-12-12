@@ -1258,6 +1258,11 @@ pub struct ArchContext {
     /// (kuna `structsynth`) The engine Architecture's `--jobs` worker ledger hook,
     /// shared: `None` outside a worker.
     pub struct_synth_shard: Option<crate::p5_types::kuna_structsynth::shard::ShardHandle>,
+    /// (kuna `frozen`) The engine Architecture's frozen switch: `structsynth`
+    /// answers from the structures held and mints none.
+    pub kuna_frozen: bool,
+    /// (kuna `frozen`) The engine Architecture's read log, shared.
+    pub kuna_reads: crate::kuna_frozen::ReadLogHandle,
     /// (kuna) `option structmerge`: may a synthesized record take in the claims
     /// of a sibling reader of the same record?
     pub struct_merge: crate::p5_types::kuna_structmerge::StructMergeMode,
@@ -1729,6 +1734,8 @@ impl ArchContext {
             float_globals_wanted: std::cell::Cell::new(false),
             struct_synth: crate::p5_types::kuna_structsynth::StructSynthMode::Locals, // (kuna) option structsynth, default `locals`; the real value is copied from the engine Architecture in `build_arch_handle`
             struct_synth_shard: None,
+            kuna_frozen: false,
+            kuna_reads: Default::default(),
             struct_merge: crate::p5_types::kuna_structmerge::StructMergeMode::Off, // (kuna) option structmerge, default `off`; the real value is copied from the engine Architecture in `build_arch_handle`
             struct_headless: crate::p5_types::kuna_structheadless::StructHeadlessMode::Off, // (kuna) option structheadless, default `off`; the real value is copied from the engine Architecture in `build_arch_handle`
             field_type: false, // (kuna) option fieldtype, copied from Architecture

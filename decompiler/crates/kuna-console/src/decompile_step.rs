@@ -148,6 +148,7 @@ pub fn decompile_one_prefollowed(
     prefollowed: Option<Funcdata>,
 ) -> DecompileStep {
     let _load = arch.load_scope();
+    kuna_decomp::kuna_frozen::clear_analysis_warnings(arch, &entry);
     let mut first = decompile_one_prefollowed_once(
         arch,
         name,

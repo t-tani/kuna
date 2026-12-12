@@ -9,6 +9,7 @@ pub mod engine_translate;
 pub mod kuna_decodekit;
 pub mod remote_provider;
 pub mod decompile_drive;
+pub mod kuna_frozen;
 pub mod kuna_fnmemory;
 pub mod kuna_fasthash;
 pub mod kuna_hostmem;

@@ -885,6 +885,7 @@ fn resolve_node(
 ) -> ForwardTransfer {
     let Some(sp) = entry.get_space() else { return ForwardTransfer::denied(reg_idx) };
     let key = (sp.get_index(), entry.get_offset());
+    crate::kuna_frozen::read_entity(&arch.kuna_reads, key.1);
     // A cycle in the closure is a recursive component: the recovery of every
     // member of it is short about the others, so nothing is proven.
     if visiting.contains(&key) || *budget == 0 {
@@ -919,6 +920,7 @@ fn declared_accounts_for_its_reads(
     arch: &crate::architecture::Architecture,
     entry: &Address,
 ) -> bool {
+    crate::kuna_frozen::read_entity(&arch.kuna_reads, entry.get_offset());
     match arch.symboltab.function_proto_pieces_across_scopes(entry) {
         Some(pieces) => pieces.first_var_arg_slot < 0,
         None => false,
@@ -980,6 +982,7 @@ fn taken_reads(
 ) -> Option<Rc<Vec<RegRead>>> {
     let sp = entry.get_space()?;
     let key = (sp.get_index(), entry.get_offset());
+    crate::kuna_frozen::read_entity(&arch.kuna_reads, key.1);
     if let Some(r) = memo.get(&(key.0, key.1, depth)) {
         return Some(Rc::clone(r));
     }
@@ -1895,8 +1898,16 @@ pub fn seed_callee_entry_dead(
         // seam either.
         if clobber_veto {
             if !arch.kuna_callee_forward_cache.contains_key(&key) {
+                // The walk's reads belong to the cache entry, and through it to
+                // every caller the entry answers.
+                let outer = crate::kuna_frozen::take_reads(arch);
                 let fwd = resolve_forward_transfer(arch, &e, reg_idx);
+                let walked = std::mem::replace(&mut *arch.kuna_reads.borrow_mut(), outer);
                 arch.kuna_callee_forward_cache.insert(key, Rc::new(fwd));
+                arch.kuna_callee_forward_reads.insert(key, Rc::new(walked.entities));
+            }
+            if let Some(walked) = arch.kuna_callee_forward_reads.get(&key) {
+                arch.kuna_reads.borrow_mut().entities.extend(walked.iter().copied());
             }
             if let Some(f) = arch.kuna_callee_forward_cache.get(&key) {
                 data.kuna_set_callee_forward(&e, Rc::clone(f));

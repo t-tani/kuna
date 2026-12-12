@@ -1232,7 +1232,12 @@ fn answer(
     unclaimed: &[(int4, int4)],
     selfs: &[int4],
 ) -> Option<Rc<Datatype>> {
-    match &data.get_arch().struct_synth_shard {
+    let arch = data.get_arch();
+    crate::kuna_frozen::read_structs(&arch.kuna_reads);
+    if arch.kuna_frozen {
+        return ledger::lookup(types, &fields, size, unclaimed, selfs);
+    }
+    match &arch.struct_synth_shard {
         Some(hook) => shard::lookup(hook, types, fields, size, unclaimed, selfs),
         None => ledger::lookup_or_mint(
             types,
