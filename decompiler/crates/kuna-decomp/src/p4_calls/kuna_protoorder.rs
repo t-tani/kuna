@@ -1841,6 +1841,7 @@ pub fn park_recovered(
         pieces.first_var_arg_slot = -1;
         arch.set_function_prototype_model_at(entry, Rc::clone(&model));
         arch.set_function_prototype_pieces_at(entry, pieces.clone());
+        arch.kuna_parked_protos.extend(stated_key(entry));
         return Ok(Recovered { pieces, trimmed });
     }
     if mode.states_types_only() {
@@ -1886,6 +1887,7 @@ pub fn park_recovered(
     }
     pieces.output_storage = crate::kuna_vfpvariadic::parked_output(data.get_arch(), &pieces);
     arch.set_function_prototype_pieces_at(entry, pieces.clone());
+    arch.kuna_parked_protos.extend(stated_key(entry));
     Ok(Recovered { pieces, trimmed })
 }
 

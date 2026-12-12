@@ -308,6 +308,7 @@ dependencies = [
  "kuna-sleigh",
  "object",
  "regex",
+ "serde_json",
  "syn 2.0.117",
  "unicode-ident",
 ]
@@ -321,6 +322,7 @@ dependencies = [
  "kuna-sleigh",
  "regex",
  "serde",
+ "serde_json",
  "slotmap",
  "smallvec",
  "thiserror 2.0.18",

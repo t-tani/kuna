@@ -161,6 +161,11 @@ impl AtLoad {
     pub fn held(&self) -> &[String] {
         &self.held
     }
+
+    /// Did the load hold a named type with this id?
+    pub fn holds(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
 }
 
 /// One member of a measured layout, as the minting call received it.
@@ -708,11 +713,17 @@ pub fn held_names(types: &dyn TypeFactory) -> Vec<String> {
 /// pointee alive, and a header rendered from this factory would otherwise
 /// reach the old structure through it and declare a name twice.
 pub fn forget_minted(types: &TypeFactoryImpl, held: &[String]) -> Result<(), String> {
+    forget_structs(
+        types,
+        (0..ledger::MAX_LEDGER_SLOTS as usize).map(slot_name).filter(|name| !held.contains(name)),
+    )
+}
+
+/// Destroy every minted structure named in `names`, its incomplete shell, and
+/// every type built on one (see [`forget_minted`]).
+pub fn forget_structs(types: &TypeFactoryImpl, names: impl IntoIterator<Item = String>) -> Result<(), String> {
     let mut gone: Vec<Rc<Datatype>> = Vec::new();
-    for name in (0..ledger::MAX_LEDGER_SLOTS as usize).map(slot_name) {
-        if held.contains(&name) {
-            continue;
-        }
+    for name in names {
         // Completing a structure leaves its incomplete shell under the same
         // name, so a name is destroyed until nothing minted answers to it.
         while let Some(ct) = types.find_by_name(&name).ok().flatten() {

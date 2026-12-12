@@ -1442,6 +1442,18 @@ pub struct Architecture {
         (int4, uintb),
         std::rc::Rc<crate::kuna_protoorder::RecoveredTypes>,
     >,
+    /// (kuna `hintstate`) The entries whose symbol-table prototype
+    /// [`crate::kuna_protoorder::park_recovered`] parked (its regparm and
+    /// `lock` branches), keyed by `(space index, entry offset)`: what tells a
+    /// park from a declaration when the hint state is exported
+    /// ([`crate::kuna_hintstate`]). Written at the park site, read by nothing
+    /// else.
+    pub kuna_parked_protos: std::collections::BTreeSet<(int4, uintb)>,
+    /// (kuna `hintstate`) The named types and `struct_N` names the factory held
+    /// when the load finished ([`crate::kuna_hintstate::mark_load_state`]):
+    /// what another process loading the same program is sure to hold.
+    /// `None` until a driver marks it.
+    pub kuna_hint_load: Option<std::rc::Rc<crate::kuna_structsynth::shard::AtLoad>>,
     /// (kuna `protoorder`) A batch drive with no callee-first order behind it
     /// (a narrowed `decompile-all`, `kuna decompile --json`) states its tail
     /// callees first as a single-function drive does.  Driver state, not an
@@ -2721,6 +2733,8 @@ impl Architecture {
             kuna_callee_forward_cache: std::collections::HashMap::new(),
             kuna_callee_forward_reads: std::collections::HashMap::new(),
             kuna_protoorder_types: std::collections::HashMap::new(),
+            kuna_parked_protos: std::collections::BTreeSet::new(),
+            kuna_hint_load: None,
             kuna_tail_callee_batch: false,
             kuna_vfp_variadic: RefCell::new(None),
             kuna_callee_reginputs: RefCell::new(std::collections::HashMap::new()),
@@ -5316,6 +5330,27 @@ impl Architecture {
                 self.kuna_callwide.clear();
             }
             self.declared_proto_models_at.insert((space.get_index(), addr.get_offset()), model);
+        }
+    }
+
+    /// The calling convention the function at `addr` was declared (or parked)
+    /// under, by address (see [`Self::declared_proto_models_at`]).
+    pub fn function_prototype_model_at(&self, addr: &Address) -> Option<&Rc<ProtoModel>> {
+        let space = addr.get_space()?;
+        self.declared_proto_models_at.get(&(space.get_index(), addr.get_offset()))
+    }
+
+    /// (kuna `hintstate`) Withdraw a prototype parked at `addr`: the pieces on
+    /// its FunctionSymbol and the convention filed for its address, as if
+    /// nothing had been parked there.
+    pub fn forget_function_prototype_at(&mut self, addr: &Address) {
+        if let Some((sid, _)) = self.symboltab.find_function_across_scopes(addr) {
+            self.symboltab.clear_function_proto_pieces(sid);
+        }
+        if let Some(space) = addr.get_space() {
+            if self.declared_proto_models_at.remove(&(space.get_index(), addr.get_offset())).is_some() {
+                self.kuna_callwide.clear();
+            }
         }
     }
 
