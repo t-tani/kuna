@@ -1835,6 +1835,11 @@ pub struct Architecture {
     /// (kuna `lazyfuncs`) Entry starts the commit installed as NAMES only, sorted, so
     /// flow reads a branch to one as a transfer, not code to follow into.
     pub lazy_entry_starts: Rc<Vec<u64>>,
+    /// (kuna) The role table (`p0_knowledge/kuna_roles.rs`): what the name
+    /// predicates answer per function entry, built once by the console at the end
+    /// of the load (`kuna_console::kuna_roles::build`); empty and unbuilt before,
+    /// when every predicate reads the name a site sees.
+    pub kuna_roles: Rc<crate::kuna_roles::RoleTable>,
     /// (kuna) Gate the discovered-no-return consumer (`noreturn_disc`), the first
     /// Listing/xref consumer; default **off**. It is a flow heuristic (a callee is
     /// no-return if ≥3 of its call sites show no valid fall-through, iterated to a
@@ -2778,6 +2783,7 @@ impl Architecture {
             analysis_fast_funcdisc: false,
             analysis_lazyfuncs: false,
             lazy_entry_starts: Rc::default(),
+            kuna_roles: Rc::default(),
             analysis_noreturn_disc: false,
             analysis_noreturn_propagate: false,
             analysis_noreturn_reach: false,
@@ -3626,8 +3632,8 @@ impl Architecture {
         // (kuna) `armfloatreturn` widens the default model with the d-registers.
         let helper = crate::kuna_armfloatreturn::applies(self)
             && entry
-                .and_then(|e| self.symboltab.function_display_name_across_scopes(e))
-                .is_some_and(|name| crate::kuna_armfloatreturn::base_pcs_helper(&name));
+                .and_then(|e| crate::kuna_roles::at_symbol(self, e))
+                .is_some_and(|role| role.arm_base_pcs_helper);
         ctx.arm_float_return = crate::kuna_armfloatreturn::applies(self) && !helper;
         ctx.arm_float_args = crate::kuna_armfloatargs::applies(self) && !helper;
         ctx.arm_base_model = self
@@ -3932,6 +3938,7 @@ impl Architecture {
         ctx.switch_modulo_bound = self.switch_modulo_bound;
         ctx.switch_extent = self.switch_extent;
         ctx.lazy_entry_starts = Rc::clone(&self.lazy_entry_starts);
+        ctx.kuna_roles = Rc::clone(&self.kuna_roles);
         // (kuna) carry the constant-select indirect-branch gate
         // (`option constselectjump`) so `JumpTable::recoverModel` reaches it.
         ctx.const_select_jump = self.const_select_jump;

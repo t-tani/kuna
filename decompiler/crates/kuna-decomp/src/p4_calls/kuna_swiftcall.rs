@@ -500,7 +500,7 @@ fn may_take_self(data: &Funcdata, id: OpId) -> bool {
         return false;
     }
     let proto = call.proto();
-    (proto.has_model() && is_swift(proto.model())) || counts_as_swift(call.get_name())
+    (proto.has_model() && is_swift(proto.model())) || crate::kuna_roles::of_call(data.get_arch(), call).swift_named
 }
 
 /// Is there a call that may take `swiftself` ([`may_take_self`]) on the dominator path from
@@ -615,7 +615,9 @@ pub fn seed_self_readers(arch: &mut crate::architecture::Architecture, data: &mu
         let call = data.get_call_specs(i);
         let entry = call.get_entry_address().clone();
         let Some(code) = entry.get_space().cloned().filter(|_| !entry.is_invalid()) else { continue };
-        if !(call.proto().has_model() && is_swift(call.proto().model())) && !counts_as_swift(call.get_name()) {
+        if !(call.proto().has_model() && is_swift(call.proto().model()))
+            && !crate::kuna_roles::of_call(data.get_arch(), call).swift_named
+        {
             continue;
         }
         let key = (code.get_index(), entry.get_offset());
@@ -636,7 +638,7 @@ pub fn seed_self_readers(arch: &mut crate::architecture::Architecture, data: &mu
 
 /// Is `name` one a Swift function may have: not a C identifier, or the
 /// engine's placeholder for an unnamed one?
-fn counts_as_swift(name: &str) -> bool {
+pub(crate) fn counts_as_swift(name: &str) -> bool {
     let c_name = !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
     !c_name || name.starts_with("sub_") || name.starts_with("FUN_")
 }

@@ -159,16 +159,13 @@ pub fn is_security_check_name(name: &str) -> bool {
     })
 }
 
-/// The callee name at a CALL-family op, as recovered at flow time
-/// (`FuncCallSpecs::get_name`, the same string the printer emits).
-fn callee_name(op: OpId, data: &Funcdata) -> Option<&str> {
-    let idx = data.get_call_specs_index(op)?;
-    let nm = data.get_call_specs(idx).get_name();
-    if nm.is_empty() {
-        None
-    } else {
-        Some(nm)
-    }
+/// Is the callee at a CALL-family op a security-check helper: a named callee
+/// (`FuncCallSpecs::get_name`, the string the printer emits, is not empty)
+/// whose role says so?
+fn callee_is_security_check(op: OpId, data: &Funcdata) -> bool {
+    let Some(idx) = data.get_call_specs_index(op) else { return false };
+    let fc = data.get_call_specs(idx);
+    !fc.get_name().is_empty() && crate::kuna_roles::of_call(data.get_arch(), fc).security_check
 }
 
 /// Does basic block `bb` consist of exactly one call, to a rustc security-check
@@ -188,10 +185,10 @@ fn block_is_security_check_handler(bb: BlockId, data: &Funcdata) -> bool {
         if matched {
             return false; // a second call: the arm does more than panic
         }
-        match callee_name(op, data) {
-            Some(name) if is_security_check_name(name) => matched = true,
-            _ => return false,
+        if !callee_is_security_check(op, data) {
+            return false;
         }
+        matched = true;
     }
     matched
 }

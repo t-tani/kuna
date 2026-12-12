@@ -821,9 +821,9 @@ fn use_agrees(
             if code_pointer(&declared) && !same_type(&declared, ty) {
                 return false;
             }
-            let callee = data.get_call_specs_index(op).map(|i| data.get_call_specs(i).get_name().to_string());
+            let callee = data.get_call_specs_index(op).map(|i| crate::kuna_roles::of_call(data.get_arch(), data.get_call_specs(i)));
             let param = usize::try_from(slot - 1).ok();
-            !callee.zip(param).is_some_and(|(name, i)| crate::kuna_callbacktype::is_callback_slot(&name, i))
+            !callee.zip(param).is_some_and(|(role, i)| crate::kuna_callbacktype::is_callback_slot(role, i))
         }
         OpCode::CPUI_STORE if slot == 2 => {
             let Some(ptr) = o.get_in(1) else { return false };

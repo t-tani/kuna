@@ -532,9 +532,8 @@ fn format_is(
         }
         OpCode::CPUI_CALL => {
             let Some(spec) = fd.get_call_specs_index(def) else { return false };
-            let name = fd.get_call_specs(spec).get_name();
-            kuna_analysis::formatstring::kuna_fmtstatic::gettext_msgid_slot(name).is_some_and(
-                |slot| input(slot as int4 + 1).is_some_and(|v| format_is(arch, fd, v, vma, seen)),
+            crate::kuna_roles::of_call(arch, fd.get_call_specs(spec)).gettext_msgid_slot.is_some_and(
+                |slot| input(int4::from(slot) + 1).is_some_and(|v| format_is(arch, fd, v, vma, seen)),
             )
         }
         _ => false,
@@ -691,7 +690,7 @@ pub(crate) fn extract_format_string_overrides(
         }
         let callpoint = op.get_addr().clone();
         // (2) Classify the callee name (printf/scanf family).
-        let Some(is_output) = apply::classify_variadic_call(spec.get_name()) else {
+        let Some(is_output) = crate::kuna_roles::of_call(arch, spec).variadic_format else {
             continue;
         };
         // (3) usesVariadicFormatString: recovered proto must be varargs with a

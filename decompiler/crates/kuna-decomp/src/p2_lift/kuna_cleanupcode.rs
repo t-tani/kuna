@@ -309,7 +309,7 @@ fn cleanup_call_ops(data: &Funcdata) -> Vec<OpId> {
     let mut victims = Vec::new();
     for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        if !is_cleanup_call_name(fc.get_name()) {
+        if !crate::kuna_roles::of_call(data.get_arch(), fc).rust_cleanup {
             continue;
         }
         let op = fc.get_op();
@@ -367,7 +367,7 @@ impl Action for ActionRemoveCleanupCode {
         }
         // Never gut the glue itself: a cleanup routine's body is calls to other
         // cleanup routines, and that IS its content.
-        if is_cleanup_call_name(data.get_name()) {
+        if crate::kuna_roles::own(data).rust_cleanup {
             return 0;
         }
         let victims = cleanup_call_ops(data);

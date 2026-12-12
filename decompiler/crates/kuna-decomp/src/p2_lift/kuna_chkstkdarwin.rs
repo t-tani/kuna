@@ -144,15 +144,15 @@ fn calls_probe(data: &Funcdata, fc: &FuncCallSpecs) -> bool {
         return false;
     }
     match data.obank().get(call).map(|op| op.code()) {
-        Some(OpCode::CPUI_CALL) => is_probe(fc.get_name()),
+        Some(OpCode::CPUI_CALL) => crate::kuna_roles::of_call(data.get_arch(), fc).chkstk_darwin,
         Some(OpCode::CPUI_CALLIND) => {
             let mut budget = MAX_OPS;
             let Some(Value::Loaded(slot)) = input_value(data, call, 0, &mut budget) else {
                 return false;
             };
-            data.get_arch()
-                .query_function(&slot)
-                .is_some_and(|(name, _, _)| is_probe(&name))
+            let arch = data.get_arch();
+            arch.query_function(&slot)
+                .is_some_and(|(name, entry, _)| crate::kuna_roles::role_for(&arch.kuna_roles, &entry, &name).chkstk_darwin)
         }
         _ => false,
     }

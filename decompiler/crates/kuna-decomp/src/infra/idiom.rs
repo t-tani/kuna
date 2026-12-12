@@ -22,6 +22,7 @@ use kuna_base::types::int4;
 use crate::block::BlockKind;
 use crate::context::{BlockId, OpId, VarnodeId};
 use crate::funcdata::Funcdata;
+use crate::kuna_roles::Role;
 
 /// A matched entry-guard loop: a conditional at the function entry whose cold
 /// arm calls a runtime routine and loops back to re-run the entry.
@@ -50,7 +51,7 @@ pub struct EntryGuardLoop {
     pub call_op: OpId,
 }
 
-/// Match one entry-guard loop whose cold-arm callee satisfies `callee`.
+/// Match one entry-guard loop whose cold-arm callee's role satisfies `callee`.
 ///
 /// The shape is held tight so a name alone can never cut a real edge:
 /// - the CALL's block `G` has exactly one in-edge and one out-edge, both `S`
@@ -65,11 +66,11 @@ pub struct EntryGuardLoop {
 /// caller that edits the CFG re-matches rather than holding stale ids.
 pub fn match_entry_guard_loop(
     data: &Funcdata,
-    callee: &dyn Fn(&str) -> bool,
+    callee: &dyn Fn(Role) -> bool,
 ) -> Option<EntryGuardLoop> {
     for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        if !callee(fc.get_name()) {
+        if !callee(crate::kuna_roles::of_call(data.get_arch(), fc)) {
             continue;
         }
         let call_op = fc.get_op();
@@ -135,11 +136,11 @@ pub fn match_entry_guard_loop(
 /// runs on a stack that holds its frame.
 pub fn match_entry_guard_halt(
     data: &Funcdata,
-    callee: &dyn Fn(&str) -> bool,
+    callee: &dyn Fn(Role) -> bool,
 ) -> Option<EntryGuardLoop> {
     for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        if !callee(fc.get_name()) {
+        if !callee(crate::kuna_roles::of_call(data.get_arch(), fc)) {
             continue;
         }
         let call_op = fc.get_op();
@@ -211,8 +212,8 @@ pub struct GuardedColdCall {
     pub call_op: OpId,
 }
 
-/// Match one guarded-cold-call diamond whose cold-arm callee satisfies
-/// `callee`.
+/// Match one guarded-cold-call diamond whose cold-arm callee's role
+/// satisfies `callee`.
 ///
 /// Held as tight as [`match_entry_guard_loop`], and by the same principle —
 /// the name is only consulted inside the shape:
@@ -230,11 +231,11 @@ pub struct GuardedColdCall {
 /// re-matches rather than holding stale ids.
 pub fn match_guarded_cold_call(
     data: &Funcdata,
-    callee: &dyn Fn(&str) -> bool,
+    callee: &dyn Fn(Role) -> bool,
 ) -> Option<GuardedColdCall> {
     for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        if !callee(fc.get_name()) {
+        if !callee(crate::kuna_roles::of_call(data.get_arch(), fc)) {
             continue;
         }
         let call_op = fc.get_op();
@@ -555,7 +556,7 @@ fn cond_reads_global_flag(data: &Funcdata, cond: VarnodeId) -> bool {
     false
 }
 
-/// Match one post-SSA barrier arm whose cold-arm callee satisfies `callee`.
+/// Match one post-SSA barrier arm whose cold-arm callee's role satisfies `callee`.
 ///
 /// The invariants, each one a refusal:
 /// - the CALL's block `A` is Basic with exactly ONE out-edge (the join) and
@@ -577,11 +578,11 @@ fn cond_reads_global_flag(data: &Funcdata, cond: VarnodeId) -> bool {
 /// removes `A`, its join phi inputs with it.
 pub fn match_guarded_cold_call_phi(
     data: &Funcdata,
-    callee: &dyn Fn(&str) -> bool,
+    callee: &dyn Fn(Role) -> bool,
 ) -> Option<GuardedColdCallPhi> {
     'calls: for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        if !callee(fc.get_name()) {
+        if !callee(crate::kuna_roles::of_call(data.get_arch(), fc)) {
             continue;
         }
         let call_op = fc.get_op();

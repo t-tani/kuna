@@ -3112,6 +3112,15 @@ impl Database {
             .min_by_key(|&(_, scope)| scope)
     }
 
+    /// (kuna `kuna_roles`) Every `(space index, entry)` some scope ever mapped a
+    /// function symbol at, in key order (an erased mapping stays listed; resolve
+    /// each through [`Self::find_function_across_scopes`]).
+    pub fn kuna_function_entries(&self) -> Vec<(usize, uintb)> {
+        let mut entries: Vec<(usize, uintb)> = self.function_scopes.keys().copied().collect();
+        entries.sort_unstable();
+        entries
+    }
+
     /// The fully-qualified display name (`namespace::path::base`) of the
     /// FunctionSymbol at `addr`, resolved across scopes, or `None` if no function
     /// starts there.  For a global function the namespace path is empty, so this

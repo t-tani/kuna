@@ -563,6 +563,18 @@ pub(super) const LIBC_IMPORTED_OBSTACK: &[(&str, Sig)] = &[
     ("_obstack_newchunk", Sig { ret: Ty::Void, params: &[Ty::NamedPtr("obstack"), Ty::Int], vararg: -1 }),
 ];
 
+/// The spelling of the named-table row [`declared_named_prototype`] would read
+/// for `name`, whatever the gate says (the rename identity
+/// [`super::libc_declaration_key`] compares).
+pub(super) fn named_declaration_key(name: &str) -> Option<&'static str> {
+    LIBC_NAMED
+        .iter()
+        .chain(LIBC_EXT_NAMED.iter())
+        .chain(LIBC_DEFINED_NAMED.iter())
+        .find(|(n, _)| *n == name)
+        .map(|(n, _)| *n)
+}
+
 /// The built-in signature for a name the OPERATOR declared, in its named-type
 /// form. `None` when the gate is off or no named table knows the name, in which
 /// case [`super::declared_libc_prototype`] answers from the `void *` tables

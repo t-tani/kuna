@@ -1445,6 +1445,10 @@ pub struct ArchContext {
     /// sorted, so the run-on cut (`kuna_switchrunon`) sees the same functions
     /// with the option on.
     pub lazy_entry_starts: Rc<Vec<u64>>,
+    /// (kuna) The role table the load built (`p0_knowledge/kuna_roles.rs`),
+    /// shared from the real architecture: what the name predicates answer per
+    /// function entry.
+    pub kuna_roles: Rc<crate::kuna_roles::RoleTable>,
     /// (kuna) Recover a `BRANCHIND` whose destination is a select over constant
     /// addresses (`option constselectjump`, `p2_lift/kuna_constselectjump.rs`).
     pub const_select_jump: crate::kuna_constselectjump::ConstSelectMode,
@@ -1872,6 +1876,7 @@ impl ArchContext {
             switch_modulo_bound: false, // (kuna) GH-9191 default off (upstream byte-identical)
             switch_extent: false, // (kuna) option switchextent; the real architecture carries the shipped default
             lazy_entry_starts: Rc::default(),
+            kuna_roles: Rc::default(),
             const_select_jump: crate::kuna_constselectjump::ConstSelectMode::Off, // (kuna) constant-select indirect branch; reset_defaults sets the shipped default
             highslice_guard: false,
             switch_guard_bound: false, // (kuna) angr opt-in default off (upstream byte-identical)

@@ -182,7 +182,7 @@ const FILLERS: &[&str] = &["bzero", "explicit_bzero", "memset"];
 
 /// Is `callee` a [`FILLERS`] entry, or its `_`-prefixed or FORTIFY
 /// (`__memset_chk`) spelling?
-fn fills(callee: &str) -> bool {
+pub(crate) fn fills(callee: &str) -> bool {
     let base = callee.trim_start_matches('_');
     let base = base.strip_suffix("_chk").map_or(base, |b| b.trim_start_matches('_'));
     FILLERS.binary_search(&base).is_ok()
@@ -250,7 +250,7 @@ fn evidence(fd: &mut Funcdata) -> BTreeMap<Target, (HighVariableId, bool, Vec<Ev
             continue;
         }
         let op = fc.get_op();
-        let filler = fills(fc.get_name());
+        let filler = crate::kuna_roles::of_call(fd.get_arch(), fc).filler;
         let sizes: Vec<Option<i32>> =
             (0..fc.proto().num_params()).map(|j| fc.proto().get_param(j).map(|p| p.get_size())).collect();
         let Some(o) = fd.obank().get(op) else { continue };

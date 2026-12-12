@@ -44,7 +44,7 @@ fn follow(data: &Funcdata, mut block: BlockId) -> (BlockId, Vec<BlockId>) {
 
 fn barrier_forwarders(data: &Funcdata) -> Option<Vec<BlockId>> {
     if !(0..data.num_calls()).any(|i| {
-        crate::kuna_gowritebarrier::is_write_barrier_name(data.get_call_specs(i).get_name())
+        crate::kuna_roles::of_call(data.get_arch(), data.get_call_specs(i)).go_write_barrier
     }) {
         return None;
     }
@@ -75,7 +75,7 @@ fn barrier_forwarders(data: &Funcdata) -> Option<Vec<BlockId>> {
                 .filter(|call| data.obank().get(call.get_op()).and_then(|op| op.get_parent()) == Some(cold))
                 .collect();
             if calls.len() != 1
-                || !crate::kuna_gowritebarrier::is_write_barrier_name(calls[0].get_name())
+                || !crate::kuna_roles::of_call(data.get_arch(), calls[0]).go_write_barrier
             {
                 continue;
             }

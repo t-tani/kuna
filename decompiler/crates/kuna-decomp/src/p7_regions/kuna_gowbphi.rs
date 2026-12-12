@@ -35,7 +35,7 @@
 use crate::action::{Action, ActionBase, ActionContext, ActionGroupList, ApplyResult};
 use crate::funcdata::Funcdata;
 use crate::idiom::match_guarded_cold_call_phi;
-use crate::kuna_gowritebarrier::{is_write_barrier_name, live};
+use crate::kuna_gowritebarrier::live;
 
 /// (kuna) `ActionGoWriteBarrierPhi` — fold shared / phi-feeding Go GC
 /// write-barrier arms post-SSA (option `gowritebarrier`).
@@ -74,7 +74,7 @@ impl Action for ActionGoWriteBarrierPhi {
         if data.num_calls() == 0 {
             return 0;
         }
-        let Some(m) = match_guarded_cold_call_phi(data, &is_write_barrier_name) else {
+        let Some(m) = match_guarded_cold_call_phi(data, &|role| role.go_write_barrier) else {
             return 0;
         };
         // One edge per apply: the fullloop re-invokes, and every later cut

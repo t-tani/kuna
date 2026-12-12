@@ -74,19 +74,27 @@ pub fn base_pcs_helper(name: &str) -> bool {
     arith || unary_or_cmp || fix || float
 }
 
-/// The model a call to `name` is laid out under where the option widened the
-/// default one: the unwidened default for a [`base_pcs_helper`], whose callers
-/// pass and read its values in core registers.
-pub fn helper_model(arch: &crate::context::ArchContext, name: &str) -> Option<Rc<ProtoModel>> {
-    arch.arm_base_model.clone().filter(|_| arch.arm_float_return && base_pcs_helper(name))
+/// The model a call to a callee is laid out under where the option widened the
+/// default one: the unwidened default when the callee is a [`base_pcs_helper`]
+/// (`helper`, its role's `arm_base_pcs_helper`), whose callers pass and read
+/// its values in core registers.
+pub fn helper_model(arch: &crate::context::ArchContext, helper: bool) -> Option<Rc<ProtoModel>> {
+    arch.arm_base_model.clone().filter(|_| arch.arm_float_return && helper)
 }
 
-/// The model a declared prototype of `name` is laid out under where the option
-/// applies to the image: the core-register model for a [`base_pcs_helper`],
-/// whose debug information states its types but not that it keeps the base
-/// standard (`long long __fixdfdi(double a)` takes `a` in r0:r1).
+/// The model a declared prototype named `name` (the declaration's own name, data
+/// it carries) is laid out under where the option applies to the image: the
+/// core-register model for a [`base_pcs_helper`], whose debug information
+/// states its types but not that it keeps the base standard
+/// (`long long __fixdfdi(double a)` takes `a` in r0:r1).
 pub fn declared_helper_model(arch: &crate::context::ArchContext, name: &str) -> Option<Rc<ProtoModel>> {
-    arch.arm_helper_model.clone().filter(|_| base_pcs_helper(name))
+    declared_callee_helper_model(arch, base_pcs_helper(name))
+}
+
+/// [`declared_helper_model`] for a callee whose role says whether it is a
+/// [`base_pcs_helper`] (`helper`).
+pub fn declared_callee_helper_model(arch: &crate::context::ArchContext, helper: bool) -> Option<Rc<ProtoModel>> {
+    arch.arm_helper_model.clone().filter(|_| helper)
 }
 
 /// Does one instruction at `addr` save or restore the VFP register bank with

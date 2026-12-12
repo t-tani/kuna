@@ -52,6 +52,8 @@ pub mod kuna_gostringinput;
 // (kuna) Language facets: what a C-shaped type means in the source language
 // (the VariantLayout-style side table on the type factory).
 pub mod kuna_langfacet;
+// (kuna) Roles: the name predicates resolved once per function entry, read by address.
+pub mod kuna_roles;
 // (kuna) PE import-by-ordinal naming from built-in export tables (load-time,
 // env-bridged).
 // (kuna) DWARF aggregate-layout import option gate (load-time, env-bridged).

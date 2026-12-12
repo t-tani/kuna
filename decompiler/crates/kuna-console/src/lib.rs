@@ -43,6 +43,7 @@ pub mod kuna_callwide;
 pub mod kuna_declaredbytes;
 pub mod kuna_coverage;
 pub mod kuna_lazyfuncs;
+pub mod kuna_roles;
 mod kuna_paramasserts;
 mod kuna_dwarfstack;
 pub mod kuna_buildstamp;

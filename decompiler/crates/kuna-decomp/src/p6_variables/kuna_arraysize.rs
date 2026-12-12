@@ -191,6 +191,11 @@ const LENGTH_CALLS: &[(&str, usize, &[usize], Says)] = &[
     ("__confstr_chk", 1, &[3], Says::Object),
 ];
 
+/// The [`LENGTH_CALLS`] key of a callee name (a role's `length_call`).
+pub(crate) fn length_call(name: &str) -> Option<&'static str> {
+    LENGTH_CALLS.iter().find(|(callee, ..)| *callee == name).map(|(callee, ..)| *callee)
+}
+
 /// Library functions whose result is how many bytes they stored at the buffer,
 /// at most their length argument.
 const RETURNS_STORED: &[&str] =
@@ -469,9 +474,11 @@ fn trace(fd: &Funcdata, base: VarnodeId, offset: intb, stored: &StoredResults) -
                 OpCode::CPUI_CALL => {
                     let slots: Vec<usize> =
                         (1..op.num_input()).filter(|s| op.get_in(*s) == Some(v)).map(|s| s as usize - 1).collect();
-                    let name = fd.get_call_specs_index(d).map(|i| fd.get_call_specs(i).get_name().to_string());
+                    let key = fd
+                        .get_call_specs_index(d)
+                        .and_then(|i| crate::kuna_roles::of_call(fd.get_arch(), fd.get_call_specs(i)).length_call);
                     for (callee, ptr, counts, _) in LENGTH_CALLS {
-                        if name.as_deref() != Some(*callee) || !slots.contains(ptr) {
+                        if key != Some(*callee) || !slots.contains(ptr) {
                             continue;
                         }
                         let mut n: Option<intb> = Some(1);
@@ -528,10 +535,10 @@ pub(super) fn gather(fd: &Funcdata, state: &mut MapState, space: &Rc<AddrSpace>)
         if o.code() != OpCode::CPUI_CALL || o.is_dead() {
             continue;
         }
-        let name = fc.get_name();
+        let key = crate::kuna_roles::of_call(fd.get_arch(), fc).length_call;
         let mut known = false;
         for (callee, ptr, counts, says) in LENGTH_CALLS {
-            if *callee != name {
+            if key != Some(*callee) {
                 continue;
             }
             known = true;
