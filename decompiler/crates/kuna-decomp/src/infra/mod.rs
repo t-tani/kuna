@@ -9,7 +9,8 @@ pub mod engine_translate;
 pub mod kuna_decodekit;
 pub mod remote_provider;
 pub mod decompile_drive;
-pub mod kuna_frozen;
+pub mod kuna_frozen; // (kuna) a render against a frozen hint state, and what it read
+pub mod kuna_hintstate; // (kuna) the park stores and minted structures as data, for another process to take in
 pub mod kuna_fnmemory;
 pub mod kuna_fasthash;
 pub mod kuna_hostmem;
