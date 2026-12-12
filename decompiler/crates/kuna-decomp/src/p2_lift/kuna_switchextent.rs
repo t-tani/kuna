@@ -94,9 +94,16 @@ pub struct EnumCalls<'a> {
     pub saved: Box<dyn Fn(&VarnodeData) -> bool + 'a>,
 }
 
+/// Is `name` the Swift runtime's multi-payload enum case query
+/// (`swift_getEnumCaseMultiPayload`, any leading `_`)?
+pub(crate) fn is_enum_case_name(name: &str) -> bool {
+    name.trim_start_matches('_') == "swift_getEnumCaseMultiPayload"
+}
+
 /// The [`EnumCalls`] of a function at `entry` under `arch`, when the image
 /// has local Swift enums and the language returns in `x0` / `RAX` and passes
-/// the second argument in `x1` / `RSI`.
+/// the second argument in `x1` / `RSI`. A call target's role
+/// (`swift_enum_case`) says whether it is the case query.
 pub fn enum_calls<'a>(arch: &'a ArchContext, translate: &dyn Translate, entry: &Address) -> Option<EnumCalls<'a>> {
     if arch.swift_enum_cases.is_empty() {
         return None;
@@ -113,9 +120,9 @@ pub fn enum_calls<'a>(arch: &'a ArchContext, translate: &dyn Translate, entry: &
             if let Some(&cases) = arch.swift_enum_cases.get(&target) {
                 return Callee::EnumAccessor(u64::from(cases));
             }
-            let name = arch.function_name_at(&Address::new(std::rc::Rc::clone(&space), target));
-            match name {
-                Some(name) if name.trim_start_matches('_') == "swift_getEnumCaseMultiPayload" => Callee::EnumCase,
+            let role = crate::kuna_roles::at_snapshot(arch, &Address::new(std::rc::Rc::clone(&space), target));
+            match role {
+                Some(role) if role.swift_enum_case => Callee::EnumCase,
                 _ => Callee::Other,
             }
         }),

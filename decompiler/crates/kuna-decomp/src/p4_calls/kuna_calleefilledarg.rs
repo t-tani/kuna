@@ -93,7 +93,7 @@ use crate::funcdata::Funcdata;
 /// any other callee, no probe for it, or one that returns, calls or reads a
 /// register on entry, the trials keep the positional rule.
 pub fn mark(call: &mut FuncCallSpecs, data: &Funcdata) {
-    let dead = (data.get_arch().callee_filled_arg && is_selector_stub(call.get_name()))
+    let dead = (data.get_arch().callee_filled_arg && crate::kuna_roles::of_call(data.get_arch(), call).objc_selector_stub)
         .then(|| data.kuna_callee_entry_dead_shared(call.get_entry_address()))
         .flatten()
         .filter(|d| d.is_trampoline());
@@ -112,7 +112,7 @@ pub fn mark(call: &mut FuncCallSpecs, data: &Funcdata) {
 
 /// Is `name` an Objective-C selector stub, `objc_msgSend$<sel>` (with the
 /// Mach-O symbol's leading underscore or without)?
-fn is_selector_stub(name: &str) -> bool {
+pub(crate) fn is_selector_stub(name: &str) -> bool {
     let name = name.strip_prefix('_').unwrap_or(name);
     name.strip_prefix("objc_msgSend$").is_some_and(|sel| !sel.is_empty())
 }

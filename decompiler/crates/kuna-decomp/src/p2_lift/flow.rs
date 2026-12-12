@@ -3526,7 +3526,11 @@ truncating the fall-through here"
             // calls the C++ ActionDefaultParams copy arm actually reaches.
             // (kuna `armfloatreturn`) A declared AEABI helper is laid out under
             // the core-register model by ActionDefaultParams instead.
-            let helper = crate::kuna_armfloatreturn::declared_helper_model(self.data.get_arch(), fc.get_name()).is_some();
+            let helper = crate::kuna_armfloatreturn::declared_callee_helper_model(
+                self.data.get_arch(),
+                crate::kuna_roles::of_call(self.data.get_arch(), &fc).arm_base_pcs_helper,
+            )
+            .is_some();
             if !is_inline_call && !fc.proto().has_model() && !helper {
                 let callee_proto = if entry.is_invalid() {
                     None

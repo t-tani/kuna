@@ -181,8 +181,8 @@ impl Action for ActionGoMorestack {
         // The loop form, and the truncated form an unstripped image's
         // discovered no-return facts produce (the back-edge never lifted, the
         // cold arm halts at the call) — same guard, same edit.
-        while let Some(m) = match_entry_guard_loop(data, &is_morestack_name)
-            .or_else(|| match_entry_guard_halt(data, &is_morestack_name))
+        while let Some(m) = match_entry_guard_loop(data, &|role| role.go_morestack)
+            .or_else(|| match_entry_guard_halt(data, &|role| role.go_morestack))
         {
             data.remove_branch(m.guard_block, m.guard_edge)
                 .expect("ActionGoMorestack: removeBranch");

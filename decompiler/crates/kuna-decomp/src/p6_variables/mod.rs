@@ -28,6 +28,8 @@ pub mod kuna_undefname;
 pub mod kuna_stablenames;
 pub mod kuna_isolated;
 pub mod kuna_libcnames;
+// (kuna) The global names one function references: what its local spellings must not capture.
+pub mod kuna_globalrefs;
 pub mod varmap;
 pub mod coreaction_cleanup;
 pub mod kuna_callretfold;

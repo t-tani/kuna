@@ -182,7 +182,7 @@ const FILLERS: &[&str] = &["bzero", "explicit_bzero", "memset"];
 
 /// Is `callee` a [`FILLERS`] entry, or its `_`-prefixed or FORTIFY
 /// (`__memset_chk`) spelling?
-fn fills(callee: &str) -> bool {
+pub(crate) fn fills(callee: &str) -> bool {
     let base = callee.trim_start_matches('_');
     let base = base.strip_suffix("_chk").map_or(base, |b| b.trim_start_matches('_'));
     FILLERS.binary_search(&base).is_ok()
@@ -250,7 +250,7 @@ fn evidence(fd: &mut Funcdata) -> BTreeMap<Target, (HighVariableId, bool, Vec<Ev
             continue;
         }
         let op = fc.get_op();
-        let filler = fills(fc.get_name());
+        let filler = crate::kuna_roles::of_call(fd.get_arch(), fc).filler;
         let sizes: Vec<Option<i32>> =
             (0..fc.proto().num_params()).map(|j| fc.proto().get_param(j).map(|p| p.get_size())).collect();
         let Some(o) = fd.obank().get(op) else { continue };
@@ -378,7 +378,8 @@ pub fn candidates(fd: &mut Funcdata) -> Vec<Candidate> {
 /// Give each candidate still printed under its number its library name, after
 /// the walk has numbered every local and recorded that numbering. Every
 /// spelling is unique against every name a variable or the scope holds, every
-/// global the program names, the callees and the function itself; under a
+/// global the function references (`kuna_globalrefs`: the callees and the
+/// function itself among them); under a
 /// carried record a local keeps the spelling it printed, and a spelling a
 /// rename took or vacated, or another local printed, goes to no one else.
 pub fn apply(fd: &mut Funcdata, candidates: &[Candidate]) {
@@ -396,12 +397,12 @@ pub fn apply(fd: &mut Funcdata, candidates: &[Candidate]) {
     taken.extend(prior.renames.values().cloned());
     taken.extend(prior.vacated_names.iter().cloned());
     let printed_before: BTreeSet<String> = prior.aliases.values().cloned().collect();
-    let globals = fd.get_arch().global_name_scope();
+    let globals = crate::kuna_globalrefs::referenced_names(fd);
     let free = |fd: &Funcdata, taken: &BTreeSet<String>, name: &str| {
         !taken.contains(name)
             && usable(fd, name)
             && fd.get_scope_local().is_none_or(|lm| !lm.local_name_used(name))
-            && globals.as_ref().is_none_or(|g| !g.has_symbol_name(name))
+            && !globals.contains(name)
     };
     let mut out: Vec<LibraryAlias> = Vec::new();
     for c in candidates {

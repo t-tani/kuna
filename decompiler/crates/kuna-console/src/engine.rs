@@ -2850,14 +2850,23 @@ impl ConsoleProgram {
         let type_code = self.arch().types().get_type_code()?;
         let min_size = self.arch().min_funcsymbol_size;
         let num_spaces = self.arch().manage().num_spaces() as int4;
+        let lazy = self.arch().is_lazy_entry(addr.get_offset());
         let arch = self.arch_mut();
         let (scope, basename) =
             arch.symboltab.find_create_scope_from_symbol_name(&name, "::", None, num_spaces)?;
+        // (kuna `kuna_roles`) Once the load built the role table, naming a
+        // function that exists changes its name only: the role is pinned first,
+        // and the name-keyed installs below (call fixup, libc declaration) stay
+        // with the name the function had.
+        let mut display_only = false;
         let name = match arch.symboltab.find_function_across_scopes(&addr) {
             Some((sym, _)) => match &explicit {
                 Some(_) => {
+                    display_only = crate::kuna_roles::pin(arch, &addr, &name);
                     arch.symboltab.rename_symbol(sym, &basename)?;
-                    install_named_call_fixup(arch, sym, &basename);
+                    if !display_only {
+                        install_named_call_fixup(arch, sym, &basename);
+                    }
                     name
                 }
                 // Nothing asked for: keep the name the image or the analysis gave
@@ -2865,9 +2874,10 @@ impl ConsoleProgram {
                 None => arch.symboltab.symbol(sym).get_display_name().to_string(),
             },
             None => {
+                display_only = lazy && explicit.is_some() && crate::kuna_roles::pin(arch, &addr, &name);
                 let sym =
                     arch.symboltab.add_function(scope, &addr, &basename, min_size, type_code)?;
-                if explicit.is_some() {
+                if explicit.is_some() && !display_only {
                     install_named_call_fixup(arch, sym, &basename);
                 }
                 name
@@ -2886,7 +2896,9 @@ impl ConsoleProgram {
         if explicit.is_some() {
             self.declared_names.insert(vma, name.clone());
             self.declared_revision = next_revision();
-            self.seed_declared_libc_prototype(&name, &addr);
+            if !display_only {
+                self.seed_declared_libc_prototype(&name, &addr);
+            }
         }
         Ok(name)
     }

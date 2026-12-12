@@ -58,10 +58,10 @@ fn every_slot_index_is_inside_the_entry_points_own_parameter_list() {
 /// every handler a parameter its source never wrote.
 #[test]
 fn cxa_atexit_is_not_a_slot() {
-    assert!(entry_for("__cxa_atexit").is_none());
-    assert!(entry_for("sigaction").is_none());
-    assert!(entry_for("qsort").is_some());
-    assert!(entry_for("signal").is_some());
+    assert!(entry_index("__cxa_atexit").is_none());
+    assert!(entry_index("sigaction").is_none());
+    assert!(entry_index("qsort").is_some());
+    assert!(entry_index("signal").is_some());
 }
 
 /// glibc and the BSDs put `qsort_r`'s comparator and its data pointer in
@@ -69,13 +69,13 @@ fn cxa_atexit_is_not_a_slot() {
 /// image links.
 #[test]
 fn qsort_r_is_not_a_slot() {
-    assert!(entry_for("qsort_r").is_none());
+    assert!(entry_index("qsort_r").is_none());
 }
 
 #[test]
 fn a_name_the_table_does_not_carry_is_not_a_slot() {
-    assert!(entry_for("memcpy").is_none());
-    assert!(entry_for("").is_none());
+    assert!(entry_index("memcpy").is_none());
+    assert!(entry_index("").is_none());
 }
 
 #[test]

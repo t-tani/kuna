@@ -117,6 +117,7 @@ use crate::context::VarnodeId;
 use crate::dtype::{type_metatype, Datatype};
 use crate::funcdata::Funcdata;
 use crate::infra::architecture::Architecture;
+use crate::kuna_roles::Role;
 use crate::p4_calls::fspec::{FuncProto, PrototypePieces};
 
 /// Whether a callback is declared by the slot it is passed to.
@@ -485,14 +486,20 @@ pub fn trace() -> bool {
     std::env::var("KUNA_CALLBACKTYPE_TRACE").is_ok_and(|v| v != "0" && !v.is_empty())
 }
 
-/// The declared slot table entry for a callee name.
-fn entry_for(name: &str) -> Option<&'static Entry> {
-    SLOTS.iter().find(|e| e.name == name)
+/// The [`SLOTS`] row index of a callee name (a role's `callback_entry`).
+pub(crate) fn entry_index(name: &str) -> Option<u8> {
+    SLOTS.iter().position(|e| e.name == name).and_then(|i| u8::try_from(i).ok())
 }
 
-/// Does the library entry point `name` declare parameter `index` a callback.
-pub fn is_callback_slot(name: &str, index: usize) -> bool {
-    entry_for(name).is_some_and(|e| e.slots.iter().any(|(i, _)| *i == index))
+/// The declared slot table entry a callee's role names.
+fn entry_of(role: Role) -> Option<&'static Entry> {
+    SLOTS.get(usize::from(role.callback_entry?))
+}
+
+/// Does the library entry point a callee's role names declare parameter
+/// `index` a callback.
+pub fn is_callback_slot(role: Role, index: usize) -> bool {
+    entry_of(role).is_some_and(|e| e.slots.iter().any(|(i, _)| *i == index))
 }
 
 /// Build the kuna [`Datatype`] for a [`Ty`].
@@ -568,11 +575,12 @@ pub fn record(arch: &mut Architecture, entry: &Address, fd: &Funcdata) {
     let mut accounted: std::collections::HashSet<(crate::context::OpId, int4)> =
         std::collections::HashSet::new();
     for i in 0..fd.num_calls() {
-        let (name, op) = {
+        let (e, op) = {
             let fc = fd.get_call_specs(i);
-            (fc.get_name().to_string(), fc.get_op())
+            (entry_of(crate::kuna_roles::of_call(fd.get_arch(), fc)), fc.get_op())
         };
-        let Some(e) = entry_for(&name) else { continue };
+        let Some(e) = e else { continue };
+        let name = e.name;
         let storage = fd.get_call_specs(i).final_input_storage().to_vec();
         let Some(model) = slot_storage(e, arch) else {
             if trace() {

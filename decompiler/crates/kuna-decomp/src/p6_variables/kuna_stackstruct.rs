@@ -169,6 +169,11 @@ const SIZED_CALLS: &[(&str, usize, &[usize])] = &[
     ("__fread_chk", 0, &[1]),
 ];
 
+/// The [`SIZED_CALLS`] key of a callee name (a role's `sized_call`).
+pub(crate) fn sized_call(name: &str) -> Option<&'static str> {
+    SIZED_CALLS.iter().find(|(callee, ..)| *callee == name).map(|(callee, ..)| *callee)
+}
+
 /// The calls the frame address `base` reaches as an argument: `None` when it
 /// reaches none, else the largest byte count a buffer call states for it
 /// (0 when no call states one).
@@ -186,9 +191,14 @@ fn call_extent(fd: &Funcdata, base: VarnodeId) -> Option<intb> {
             continue;
         }
         called = true;
-        let Some(name) = fd.get_call_specs_index(d).map(|i| fd.get_call_specs(i).get_name().to_string()) else { continue };
+        let Some(key) = fd
+            .get_call_specs_index(d)
+            .map(|i| crate::kuna_roles::of_call(fd.get_arch(), fd.get_call_specs(i)).sized_call)
+        else {
+            continue;
+        };
         for (callee, ptr, sizes) in SIZED_CALLS {
-            if *callee != name || !slots.contains(ptr) {
+            if key != Some(*callee) || !slots.contains(ptr) {
                 continue;
             }
             let mut n: intb = 1;

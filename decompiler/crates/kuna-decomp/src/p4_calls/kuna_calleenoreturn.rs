@@ -1,4 +1,7 @@
 //! The no-return contract shared by flow construction and callee write probes.
+//!
+//! The name tests read the callee's role (`p0_knowledge/kuna_roles.rs`), so a
+//! rename after the load's role table was built does not change them.
 
 use crate::architecture::Architecture;
 use kuna_base::address::Address;
@@ -13,30 +16,24 @@ pub(crate) fn is_no_return(arch: &Architecture, entry: &Address) -> bool {
     {
         return true;
     }
-    let name = arch.symboltab.function_display_name_across_scopes(entry);
-    if let Some(name) = name.as_deref() {
-        if arch.analysis_noreturn_known
-            && crate::kuna_noreturn_externmatch::is_known_noreturn_name(name)
-        {
+    let role = crate::kuna_roles::at_symbol(arch, entry);
+    if let Some(role) = role {
+        if arch.analysis_noreturn_known && role.noreturn_known {
             return true;
         }
-        if arch.go_bounds && arch.source_lang().is_go() && crate::kuna_gobounds::is_go_check_name(name) {
+        if arch.go_bounds && arch.source_lang().is_go() && role.go_check {
             return true;
         }
-        if arch.strip_security_check && crate::kuna_securitycheck::is_security_check_name(name) {
+        if arch.strip_security_check && role.security_check {
             return true;
         }
     }
     if arch.analysis_noreturn_known {
-        let name = arch
-            .remote_scope
-            .as_ref()
-            .and_then(|remote| remote.function_at(entry))
-            .map(|facts| facts.display_name)
-            .or(name);
-        return name
-            .as_deref()
-            .is_some_and(crate::kuna_noreturnextern::matches_noreturn_extern_name);
+        // ghidra-mode: the host's display name, which no local rename reaches.
+        if let Some(facts) = arch.remote_scope.as_ref().and_then(|remote| remote.function_at(entry)) {
+            return crate::kuna_noreturnextern::matches_noreturn_extern_name(&facts.display_name);
+        }
+        return role.is_some_and(|role| role.noreturn_extern);
     }
     false
 }
@@ -45,12 +42,9 @@ pub(crate) fn is_no_return(arch: &Architecture, entry: &Address) -> bool {
 /// `fallthrough`) to a `<prefix>__<entry>` proxy stub is no-return when it is the
 /// last instruction of its sized function (`kuna_noreturn_externmatch.rs`).
 pub(crate) fn is_proxy_no_return_at(arch: &Architecture, entry: &Address, call: &Address, fallthrough: &Address) -> bool {
-    use crate::kuna_noreturn_externmatch::{call_ends_function, is_proxy_noreturn_name, is_stub_body};
+    use crate::kuna_noreturn_externmatch::{call_ends_function, is_stub_body};
     arch.analysis_noreturn_known
         && call_ends_function(arch, call, fallthrough)
-        && arch
-            .symboltab
-            .function_display_name_across_scopes(entry)
-            .is_some_and(|name| is_proxy_noreturn_name(&name))
+        && crate::kuna_roles::at_symbol(arch, entry).is_some_and(|role| role.noreturn_proxy)
         && is_stub_body(arch, entry)
 }

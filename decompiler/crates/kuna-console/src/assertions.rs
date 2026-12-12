@@ -1032,6 +1032,11 @@ pub fn function_seed(
     entry: &Address,
     single: bool,
 ) -> FunctionSeed {
+    // (kuna `kuna_roles`) A rename after the role table was built changes the
+    // printed name only: directives and parked prototypes keep binding through
+    // the name the function had.
+    let bound = prog.arch().kuna_roles.name_before_rename(entry).map(str::to_string);
+    let name = bound.as_deref().unwrap_or(name);
     let directives = prog.local_directives();
     let mut seed = FunctionSeed {
         pending_proto: prog.pending_prototype(name).cloned(),

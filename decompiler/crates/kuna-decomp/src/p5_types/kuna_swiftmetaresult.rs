@@ -33,7 +33,7 @@ use crate::funcdata::Funcdata;
 const ACCESSOR: &str = ".type_metadata_accessor";
 const INSTANTIATE: &str = "__swift_instantiateConcreteTypeFromMangledName";
 
-fn returns_metadata(callee: &str) -> bool {
+pub(crate) fn returns_metadata(callee: &str) -> bool {
     callee.ends_with(ACCESSOR) || callee.starts_with(INSTANTIATE)
 }
 
@@ -44,7 +44,7 @@ pub fn contribute(data: &mut Funcdata) {
     if !arch.swift_metadata_results || !arch.analysis_valuewitness {
         return;
     }
-    if !(0..data.num_calls()).any(|i| returns_metadata(data.get_call_specs(i).get_name())) {
+    if !(0..data.num_calls()).any(|i| crate::kuna_roles::of_call(&arch, data.get_call_specs(i)).swift_metadata_result) {
         return;
     }
     let Some(tlst) = arch.types() else { return };
@@ -55,7 +55,7 @@ pub fn contribute(data: &mut Funcdata) {
     let mut sites: Vec<(Address, Rc<Datatype>)> = Vec::new();
     for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        if !returns_metadata(fc.get_name()) {
+        if !crate::kuna_roles::of_call(&arch, fc).swift_metadata_result {
             continue;
         }
         let Some(o) = data.obank().get(fc.get_op()) else { continue };

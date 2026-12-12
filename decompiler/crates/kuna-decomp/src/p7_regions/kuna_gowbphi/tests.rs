@@ -59,5 +59,5 @@ fn apply_is_inert_without_gate_calls_or_shape() {
     // Always, but no calls / no shape.
     let mut fd = build_fd(GoWriteBarrierMode::Always, SourceLang::Unknown);
     assert_eq!(a.apply(&mut fd, &mut ctx), 0);
-    assert!(match_guarded_cold_call_phi(&fd, &is_write_barrier_name).is_none());
+    assert!(match_guarded_cold_call_phi(&fd, &|role| role.go_write_barrier).is_none());
 }

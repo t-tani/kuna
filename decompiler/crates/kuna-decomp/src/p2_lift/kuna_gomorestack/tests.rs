@@ -106,7 +106,7 @@ fn live_follows_mode_and_language() {
 #[test]
 fn apply_and_matcher_are_inert_without_calls() {
     let mut fd = build_fd(GoMorestackMode::Always, SourceLang::Unknown);
-    assert!(match_entry_guard_loop(&fd, &is_morestack_name).is_none());
+    assert!(match_entry_guard_loop(&fd, &|role| role.go_morestack).is_none());
     let mut action = ActionGoMorestack { base: ActionBase::new(0, "gomorestack", "deadcode") };
     let mut ctx = ActionContext::default();
     assert_eq!(action.apply(&mut fd, &mut ctx), 0);

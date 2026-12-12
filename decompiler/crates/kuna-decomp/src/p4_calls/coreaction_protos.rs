@@ -588,12 +588,22 @@ impl Action for ActionDefaultParams {
                             // follows the image's float convention.
                             let seed_model = callee_model
                                 .or_else(|| {
+                                    // The parked declaration's own name is data the
+                                    // declaration carries, not the callee's symbol.
                                     crate::kuna_armfloatreturn::declared_helper_model(&arch, &pieces.name).or_else(|| {
-                                        crate::kuna_armfloatreturn::declared_helper_model(&arch, data.get_call_specs(i).get_name())
+                                        crate::kuna_armfloatreturn::declared_callee_helper_model(
+                                            &arch,
+                                            crate::kuna_roles::of_call(&arch, data.get_call_specs(i)).arm_base_pcs_helper,
+                                        )
                                     })
                                 })
                                 .or_else(|| crate::kuna_typedcallabi::undeclared_model(&arch, &pieces))
-                                .or_else(|| crate::kuna_armfloatreturn::helper_model(&arch, &pieces.name))
+                                .or_else(|| {
+                                    crate::kuna_armfloatreturn::helper_model(
+                                        &arch,
+                                        crate::kuna_armfloatreturn::base_pcs_helper(&pieces.name),
+                                    )
+                                })
                                 .unwrap_or(dfp);
                             match fp.seed_locked_from_pieces(
                                 &pieces,
@@ -624,7 +634,8 @@ impl Action for ActionDefaultParams {
                 };
                 match callee_proto {
                     Some(calleeproto) => {
-                        let model = crate::kuna_armfloatreturn::helper_model(&arch, data.get_call_specs(i).get_name())
+                        let helper = crate::kuna_roles::of_call(&arch, data.get_call_specs(i)).arm_base_pcs_helper;
+                        let model = crate::kuna_armfloatreturn::helper_model(&arch, helper)
                             .unwrap_or_else(|| evalfp.clone());
                         data.get_call_specs_mut(i).proto_mut().copy(&calleeproto);
                         let fc = data.get_call_specs(i);
@@ -643,7 +654,8 @@ impl Action for ActionDefaultParams {
                         // bound to a model without a signature, has its
                         // arguments recovered under that model.
                         let virtual_model = crate::kuna_calleereginputs::virtual_call(data, data.get_call_specs(i).get_op());
-                        let model = crate::kuna_armfloatreturn::helper_model(&arch, data.get_call_specs(i).get_name())
+                        let helper = crate::kuna_roles::of_call(&arch, data.get_call_specs(i)).arm_base_pcs_helper;
+                        let model = crate::kuna_armfloatreturn::helper_model(&arch, helper)
                             .or_else(|| crate::kuna_swiftcall::throwing_call(data, data.get_call_specs(i).get_op()))
                             .or(bound_model)
                             .or_else(|| crate::kuna_swiftcall::indirect_call(data, data.get_call_specs(i).get_op()))

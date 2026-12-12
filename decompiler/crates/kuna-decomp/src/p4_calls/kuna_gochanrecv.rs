@@ -11,7 +11,8 @@ use crate::dtype::type_metatype;
 use crate::fspec::{FuncProto, ProtoParameter, PrototypePieces};
 use crate::funcdata::Funcdata;
 
-const HELPER: &str = "runtime.chanrecv2";
+/// The receive helper's name (its role's `go_chanrecv2`).
+pub(crate) const HELPER: &str = "runtime.chanrecv2";
 
 /// Verify the guarded hot path preserves RAX, passes a private word in RBX,
 /// and returns with AL untouched after a direct receive.
@@ -111,7 +112,7 @@ fn contract(arch: &Architecture, data: &Funcdata) -> Option<(int4, Address, Func
     let mut calls = (0..data.num_calls()).filter(|&index| {
         let fc = data.get_call_specs(index);
         fc.get_entry_address() == &target
-            && fc.get_name() == HELPER
+            && crate::kuna_roles::of_call(data.get_arch(), fc).go_chanrecv2
             && !fc.proto().has_model()
             && !fc.proto().is_inline()
             && !fc.proto().is_no_return()

@@ -97,11 +97,11 @@ fn panic_only(data: &Funcdata, block: BlockId) -> Option<&str> {
                     return None;
                 }
                 let idx = data.get_call_specs_index(op)?;
-                let name = data.get_call_specs(idx).get_name();
-                if !is_go_check_name(name) {
+                let fc = data.get_call_specs(idx);
+                if !crate::kuna_roles::of_call(data.get_arch(), fc).go_check {
                     return None;
                 }
-                found = Some(name);
+                found = Some(fc.get_name());
             }
             OpCode::CPUI_STORE | OpCode::CPUI_CALLIND | OpCode::CPUI_CALLOTHER => return None,
             _ => {}

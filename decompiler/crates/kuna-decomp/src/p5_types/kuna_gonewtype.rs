@@ -72,7 +72,7 @@ const NEWOBJECT: &str = "runtime.newobject";
 /// (`runtime.mallocgcSmallScanNoHeaderSC4`, `runtime.mallocgcTiny`,
 /// `runtime.mallocgcLarge`, ...) share the mallocgc signature, so the
 /// descriptor sits second and the suffix is held to plain alphanumerics.
-fn descriptor_slot(name: &str) -> Option<int4> {
+pub(crate) fn descriptor_slot(name: &str) -> Option<int4> {
     if name == NEWOBJECT {
         return Some(1);
     }
@@ -89,7 +89,8 @@ pub fn contribute(data: &mut Funcdata) {
     let mut sites: Vec<(Address, Rc<Datatype>)> = Vec::new();
     for i in 0..data.num_calls() {
         let fc = data.get_call_specs(i);
-        let Some(slot) = descriptor_slot(fc.get_name()) else { continue };
+        let Some(slot) = crate::kuna_roles::of_call(data.get_arch(), fc).go_alloc_descriptor_slot else { continue };
+        let slot = int4::from(slot);
         let op = fc.get_op();
         if let Some(site) = resolve_site(data, op, slot) {
             sites.push(site);

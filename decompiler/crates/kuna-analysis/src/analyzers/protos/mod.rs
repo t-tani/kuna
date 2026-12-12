@@ -427,6 +427,20 @@ pub fn declared_libc_prototype(
     build_pieces(name, sig, types, word_size, layout).ok()
 }
 
+/// The built-in declaration [`declared_libc_prototype`] answers for `name`, as
+/// its table's own spelling: what a `function` declaration of this name parks,
+/// compared by the console's role of a name (`kuna_console::kuna_roles`). A name
+/// only the `libctypes` named tables carry counts whether that gate is on or
+/// not, so two names that could park different declarations never compare equal.
+pub fn libc_declaration_key(name: &str) -> Option<&'static str> {
+    kuna_libctypes::named_declaration_key(name).or_else(|| {
+        LIBC.iter()
+            .chain(kuna_libcsigs::LIBC_EXT.iter())
+            .find(|(n, _)| *n == name)
+            .map(|(n, _)| *n)
+    })
+}
+
 /// Collect the set of FUNC symbol names present in the object — the names the
 /// prototype table is matched against. Two format-neutral sources, unioned:
 ///

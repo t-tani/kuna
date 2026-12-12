@@ -177,8 +177,6 @@ pub struct GlobalQuery {
     pub owned: kuna_base::address::RangeList,
     /// The boolean-property map (C++ `Database::flagbase`), for `getProperty`.
     pub flagbase: kuna_base::partmap::PartMap<Address, uint4>,
-    /// Every entry's symbol name, built on first use by [`GlobalQuery::has_symbol_name`].
-    symbol_name_set: std::cell::OnceCell<std::collections::BTreeSet<Box<str>>>,
     /// Whether any entry carries a parked `func_extra_pop`.
     has_extra_pop: bool,
 }
@@ -310,7 +308,6 @@ impl GlobalQuery {
             space_indexes,
             owned,
             flagbase,
-            symbol_name_set: std::cell::OnceCell::new(),
             has_extra_pop,
         }
     }
@@ -323,23 +320,11 @@ impl GlobalQuery {
         self.entries.clone()
     }
 
-    /// Every identifier owned by the snapshotted global scope.
-    ///
-    /// Declaration-name allocation uses this conservative set to prevent a
-    /// generated local suffix from shadowing a global reference in the same C
-    /// function. Multiple mapped pieces of one Symbol may repeat a name; callers
-    /// that care about uniqueness can collect these into a set.
-    pub fn symbol_names(&self) -> impl Iterator<Item = &str> {
-        self.entries.iter().map(|entry| entry.symbol_name.as_str())
-    }
-
-    /// Whether any entry of this snapshot carries `name`. The set is built once
-    /// per snapshot, so a declaration pass asks by name instead of copying every
-    /// global identifier for every function it prints.
-    pub fn has_symbol_name(&self, name: &str) -> bool {
-        self.symbol_name_set
-            .get_or_init(|| self.symbol_names().map(Box::from).collect())
-            .contains(name)
+    /// The names of the symbols whose storage starts at `offset` in
+    /// `space_index`: what the printer may name a constant equal to that
+    /// address by (`kuna_globalrefs`).
+    pub fn names_starting_at(&self, space_index: int4, offset: u64) -> impl Iterator<Item = &str> {
+        self.entries_starting_at(space_index, offset).map(|entry| entry.symbol_name.as_str())
     }
 
     /// The entry of the last function symbol at or before `offset` in
@@ -1450,6 +1435,10 @@ pub struct ArchContext {
     /// sorted, so the run-on cut (`kuna_switchrunon`) sees the same functions
     /// with the option on.
     pub lazy_entry_starts: Rc<Vec<u64>>,
+    /// (kuna) The role table the load built (`p0_knowledge/kuna_roles.rs`),
+    /// shared from the real architecture: what the name predicates answer per
+    /// function entry.
+    pub kuna_roles: Rc<crate::kuna_roles::RoleTable>,
     /// (kuna) Recover a `BRANCHIND` whose destination is a select over constant
     /// addresses (`option constselectjump`, `p2_lift/kuna_constselectjump.rs`).
     pub const_select_jump: crate::kuna_constselectjump::ConstSelectMode,
@@ -1879,6 +1868,7 @@ impl ArchContext {
             switch_modulo_bound: false, // (kuna) GH-9191 default off (upstream byte-identical)
             switch_extent: false, // (kuna) option switchextent; the real architecture carries the shipped default
             lazy_entry_starts: Rc::default(),
+            kuna_roles: Rc::default(),
             const_select_jump: crate::kuna_constselectjump::ConstSelectMode::Off, // (kuna) constant-select indirect branch; reset_defaults sets the shipped default
             highslice_guard: false,
             switch_guard_bound: false, // (kuna) angr opt-in default off (upstream byte-identical)
@@ -2175,10 +2165,10 @@ impl ArchContext {
             .map_or(0, |gq| gq.get_property(addr))
     }
 
-    /// The global-scope snapshot local-name allocation checks identifiers
-    /// against. In remote mode this is the merged cache accumulated while
-    /// resolving the function; standalone mode reads the frozen per-function
-    /// Database snapshot.
+    /// The global-scope snapshot local-name allocation resolves the function's
+    /// global references in (`kuna_globalrefs`). In remote mode this is the
+    /// merged cache accumulated while resolving the function; standalone mode
+    /// reads the frozen per-function Database snapshot.
     pub fn global_name_scope(&self) -> Option<Rc<GlobalQuery>> {
         self.remote_scope
             .as_ref()

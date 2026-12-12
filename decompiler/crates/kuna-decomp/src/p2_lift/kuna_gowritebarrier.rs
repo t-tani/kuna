@@ -178,7 +178,7 @@ impl Action for ActionGoWriteBarrier {
             return 0;
         }
         let mut changed = 0;
-        while let Some(m) = match_guarded_cold_call(data, &is_write_barrier_name) {
+        while let Some(m) = match_guarded_cold_call(data, &|role| role.go_write_barrier) {
             data.remove_branch(m.guard_block, m.guard_edge)
                 .expect("ActionGoWriteBarrier: removeBranch");
             data.remove_unreachable_blocks(false, true)

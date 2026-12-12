@@ -77,7 +77,7 @@ pub(crate) fn arguments(data: &Funcdata, fc: &FuncCallSpecs) -> Vec<ParameterPie
         if !fc.is_dotdotdot()
             || !fc.proto().is_input_locked()
             || !fc.proto().has_model()
-            || fc.get_name().contains("scanf")
+            || crate::kuna_roles::of_call(data.get_arch(), fc).scanf_like
         {
             return None;
         }

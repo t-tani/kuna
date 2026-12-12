@@ -111,7 +111,7 @@ fn live_follows_mode_and_language() {
 #[test]
 fn apply_and_matcher_are_inert_without_calls() {
     let mut fd = build_fd(GoWriteBarrierMode::Always, SourceLang::Unknown);
-    assert!(match_guarded_cold_call(&fd, &is_write_barrier_name).is_none());
+    assert!(match_guarded_cold_call(&fd, &|role| role.go_write_barrier).is_none());
     let mut action = ActionGoWriteBarrier { base: ActionBase::new(0, "gowritebarrier", "deadcode") };
     let mut ctx = ActionContext::default();
     assert_eq!(action.apply(&mut fd, &mut ctx), 0);

@@ -52,8 +52,9 @@ fn spellable_types_have_the_width_and_a_c_name() {
 #[test]
 fn library_callback_slots_are_known() {
     use crate::kuna_callbacktype::is_callback_slot;
-    assert!(is_callback_slot("qsort", 3));
-    assert!(is_callback_slot("signal", 1));
-    assert!(!is_callback_slot("qsort", 0));
-    assert!(!is_callback_slot("memcpy", 0));
+    use crate::kuna_roles::Role;
+    assert!(is_callback_slot(Role::of_name("qsort"), 3));
+    assert!(is_callback_slot(Role::of_name("signal"), 1));
+    assert!(!is_callback_slot(Role::of_name("qsort"), 0));
+    assert!(!is_callback_slot(Role::of_name("memcpy"), 0));
 }
