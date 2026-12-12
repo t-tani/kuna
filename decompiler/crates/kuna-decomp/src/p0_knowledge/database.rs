@@ -2957,6 +2957,15 @@ impl Database {
         );
     }
 
+    /// (kuna `hintstate`) Remove the prototype parked on a FunctionSymbol, leaving
+    /// it undeclared.
+    pub fn clear_function_proto_pieces(&mut self, sid: SymbolId) {
+        self.kuna_gen += 1;
+        if let SymbolKind::Function { proto_pieces, .. } = &mut self.symbols[sid].kind {
+            *proto_pieces = None;
+        }
+    }
+
     fn write_function_prototype(kind: &mut SymbolKind, prototype: FunctionPrototype) {
         if let SymbolKind::Function { proto_pieces, pointer_receiver, .. } = kind {
             *proto_pieces = Some(Box::new(prototype));

@@ -28,6 +28,8 @@ object = { workspace = true, features = ["write"] }
 # The register<->global over-merge render gate (`tests/verify_global_regmerge.rs`)
 # asserts, via a word-boundary regex, that no raw register / `Unique<hex>` leaks.
 regex.workspace = true
+# The hint-state round trip (`tests/verify_hintstate.rs`) measures the JSON form.
+serde_json = "1"
 # The Rust-output syntax gate (`tests/verify_outlang_rust_syntax.rs`).
 syn.workspace = true
 
@@ -131,3 +133,7 @@ path = "tests/verify_swiftdemangle.rs"
 [[test]]
 name = "verify_gotypes"
 path = "tests/verify_gotypes.rs"
+
+[[test]]
+name = "verify_hintstate"
+path = "tests/verify_hintstate.rs"

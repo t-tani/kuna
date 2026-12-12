@@ -2504,6 +2504,56 @@ pub fn without_objects(arch: &mut crate::architecture::Architecture) {
     arch.kuna_elemptr = Ledger { no_objects: true, ..Ledger::default() };
 }
 
+/// (kuna `hintstate`) Everything [`seed`] reads of a [`Ledger`], as owned and
+/// ordered data: what a hint state carries to another process
+/// ([`crate::kuna_hintstate`]). The verdicts and the recording flag are not
+/// part of it: only [`record`] and [`disagreements`] read them, and a ledger
+/// rebuilt from these parts records nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SeedParts {
+    pub no_objects: bool,
+    pub stated: BTreeMap<(int4, uintb), Stated>,
+    pub blocked: BTreeMap<u64, BTreeSet<Obj>>,
+    pub adopt: BTreeMap<u64, Signs>,
+    pub settled: Signs,
+    pub disputed: BTreeSet<Obj>,
+}
+
+impl Ledger {
+    /// What [`seed`] reads of this ledger.
+    pub fn seed_parts(&self) -> SeedParts {
+        SeedParts {
+            no_objects: self.no_objects,
+            stated: self.stated.iter().map(|(&k, st)| (k, (**st).clone())).collect(),
+            blocked: self.blocked.iter().map(|(&f, b)| (f, (**b).clone())).collect(),
+            adopt: self.adopt.iter().map(|(&f, a)| (f, (**a).clone())).collect(),
+            settled: (*self.settled).clone(),
+            disputed: self.disputed.clone(),
+        }
+    }
+
+    /// A ledger that seeds exactly as one holding `parts` does, recording
+    /// nothing and holding no verdicts.
+    pub fn from_seed_parts(parts: SeedParts) -> Ledger {
+        Ledger {
+            recording: false,
+            no_objects: parts.no_objects,
+            stated: parts.stated.into_iter().map(|(k, st)| (k, Rc::new(st))).collect(),
+            verdicts: BTreeMap::new(),
+            blocked: parts.blocked.into_iter().map(|(f, b)| (f, Rc::new(b))).collect(),
+            adopt: parts.adopt.into_iter().map(|(f, a)| (f, Rc::new(a))).collect(),
+            settled: Rc::new(parts.settled),
+            disputed: parts.disputed,
+        }
+    }
+
+    /// Does the ledger hold anything at all: a recording, a verdict, or
+    /// anything [`seed`] reads?
+    pub fn is_pristine(&self) -> bool {
+        !self.recording && self.verdicts.is_empty() && self.seed_parts() == SeedParts::default()
+    }
+}
+
 /// End a batch's recording; the blocked sets stay for any later redo.
 pub fn stop(arch: &mut crate::architecture::Architecture) {
     arch.kuna_elemptr.recording = false;
