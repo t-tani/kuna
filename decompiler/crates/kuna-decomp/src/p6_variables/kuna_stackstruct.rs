@@ -490,7 +490,7 @@ pub(super) fn coalesce(fd: &Funcdata, state: &mut MapState, space: &Rc<AddrSpace
     let Some(&lowest) = bases.keys().next() else { return };
     let known = fd.stack_records();
     let settled =
-        fd.has_type_recovery_started() && !fd.is_type_recovery_exceeded() && fd.kuna_infertypes_settled();
+        fd.has_type_recovery_started() && !fd.kuna_infertypes_exceeded() && fd.kuna_infertypes_settled();
     if known.is_empty() && !settled {
         return;
     }

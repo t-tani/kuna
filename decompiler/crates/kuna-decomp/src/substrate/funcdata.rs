@@ -530,6 +530,11 @@ pub struct Funcdata {
     /// up to seven passes.  A pass that wants a decided pointer picture reads
     /// this instead.
     kuna_infertypes_settled: bool,
+    /// (kuna `structsynth`) Did this analysis's `ActionInferTypes` reach its
+    /// pass ceiling?  The C++ `typerecovery_exceeded` flag says the same, but
+    /// `clear` keeps it (`funcdata.cc`'s mask), so after a restart it still
+    /// describes the lattice of the pass the restart threw away.
+    kuna_infertypes_exceeded: bool,
     /// (kuna `structheadless`) What a function with a headless record keeps;
     /// boxed, since most functions have none and a `Funcdata` is moved whole.
     kuna_headless: Option<Box<HeadlessState>>,
@@ -1062,6 +1067,7 @@ impl Funcdata {
             kuna_tailmerge_dropped: Vec::new(),
             kuna_tailmerge_calls: Vec::new(),
             kuna_infertypes_settled: false,
+            kuna_infertypes_exceeded: false,
             kuna_headless: None,
             kuna_call_target_types: std::collections::HashMap::new(),
             kuna_field_calls: Vec::new(),
@@ -3954,6 +3960,7 @@ impl Funcdata {
     /// Mark propagation passes have reached maximum (C++ `setTypeRecoveryExceeded`).
     pub fn set_type_recovery_exceeded(&mut self) {
         self.flags |= funcdata_flags::typerecovery_exceeded;
+        self.kuna_infertypes_exceeded = true;
     }
     /// (kuna `structsynth`) Record whether the propagation pass just run left the
     /// type lattice unchanged.
@@ -3963,6 +3970,12 @@ impl Funcdata {
     /// (kuna `structsynth`) Has type propagation reached its fixpoint?
     pub fn kuna_infertypes_settled(&self) -> bool {
         self.kuna_infertypes_settled
+    }
+    /// (kuna `structsynth`) Did type propagation in the current analysis give up
+    /// unsettled?  Unlike [`Funcdata::is_type_recovery_exceeded`], a restart
+    /// clears it: the lattice the restarted pass builds is judged on its own.
+    pub fn kuna_infertypes_exceeded(&self) -> bool {
+        self.kuna_infertypes_exceeded
     }
     /// (kuna `structheadless`) Remember the pointer type `prior` a headless record
     /// replaced on the parameter in `addr`/`size`.
@@ -5174,6 +5187,7 @@ impl Funcdata {
         self.kuna_chainfold_granted = false;
         self.kuna_restart_now = false;
         self.kuna_infertypes_settled = false;
+        self.kuna_infertypes_exceeded = false;
         self.kuna_headless = None;
         self.kuna_latch_joins = 0;
         self.kuna_latch_threads = 0;

@@ -1146,7 +1146,16 @@ fn synthesize(data: &mut Funcdata) -> bool {
                 slot.pointer = p;
             }
         }
-        let Some((mut fields, size)) = fields_for(types.as_ref(), &e) else { continue };
+        let Some((mut fields, size)) = fields_for(types.as_ref(), &e) else {
+            if trace_on() {
+                eprintln!(
+                    "[structsynth] fn={:#x} accepted base has no layout: {:?}",
+                    data.get_address().get_offset(),
+                    e.slots.iter().map(|(off, s)| (*off, s.width)).collect::<Vec<_>>(),
+                );
+            }
+            continue;
+        };
         if crate::kuna_fieldtype::trace_on() {
             let rows: Vec<_> = fields
                 .iter()
@@ -1180,6 +1189,12 @@ fn synthesize(data: &mut Funcdata) -> bool {
             crate::kuna_structflow::fits(data, base, &want, &own, &unclaimed)
         });
         let Some(st) = flowed.or_else(|| answer(data, types.as_ref(), fields, size, &unclaimed, &selfs)) else {
+            if trace_on() {
+                eprintln!(
+                    "[structsynth] fn={:#x} a layout of {size:#x} bytes has no structure",
+                    data.get_address().get_offset(),
+                );
+            }
             continue;
         };
         // The pointer is taken only once the structure is COMPLETE: completing a
@@ -1197,7 +1212,15 @@ fn synthesize(data: &mut Funcdata) -> bool {
             .filter(|v| v.is_input() && points_at_headless_record(&ct))
             .map(|v| (v.get_addr().clone(), v.get_size()))
             .zip(vn_type(data, vn).filter(|t| crate::kuna_structheadless::gives_a_pointee(t)));
-        if data.vn_update_type_locked(vn, ct, true, false) {
+        let installed = data.vn_update_type_locked(vn, Rc::clone(&ct), true, false);
+        if trace_on() {
+            eprintln!(
+                "[structsynth] fn={:#x} install {}: {installed}",
+                data.get_address().get_offset(),
+                ct.get_ptr_to().map(|p| p.get_name().to_string()).unwrap_or_default(),
+            );
+        }
+        if installed {
             changed = true;
             if let Some(((addr, size), prior)) = prior {
                 data.kuna_note_headless_prior(addr, size, prior);
@@ -1230,7 +1253,7 @@ fn wants_settle_pass(data: &mut Funcdata) -> bool {
     let mode = data.get_arch().struct_headless;
     if !(closed || mode.open())
         || !data.has_type_recovery_started()
-        || data.is_type_recovery_exceeded()
+        || data.kuna_infertypes_exceeded()
         || data.kuna_infertypes_settled()
     {
         return false;
@@ -1795,9 +1818,11 @@ impl Action for ActionStructSynth {
             return 0;
         }
         // A lattice that is still moving has not decided what is a pointer, and
-        // one that never settled is not evidence at all.
+        // one that never settled is not evidence at all. Only this analysis's
+        // lattice counts: a pass a restart threw away may have run out of
+        // propagation passes where the one in front of us settles.
         if !data.has_type_recovery_started()
-            || data.is_type_recovery_exceeded()
+            || data.kuna_infertypes_exceeded()
             || !data.kuna_infertypes_settled()
         {
             return 0;

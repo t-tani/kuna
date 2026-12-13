@@ -427,7 +427,9 @@ fn inert_nonempty(arch: &Architecture) -> Vec<&'static str> {
     let cv = &arch.kuna_calleevote;
     let ca = &arch.kuna_callerargs;
     let gt = &arch.kuna_gottailcall;
+    let sf = &arch.kuna_structflow;
     [
+        ("structflow", sf.summaries.is_empty() && sf.decided.is_empty()),
         ("callbacktype", cb.by_caller.is_empty() && cb.own.is_empty()),
         ("calleevote", cv.sites.is_empty() && cv.own.is_empty() && cv.stated.is_empty()),
         (

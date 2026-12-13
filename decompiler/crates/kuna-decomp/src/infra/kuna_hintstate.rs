@@ -19,7 +19,7 @@
 //!
 //! The ledgers only a callee-first driver records (`callbacktype`,
 //! `calleevote` apart from its load-time `closed` set, `callerargs`,
-//! `gottailcall`) are not carried; a state exported while one holds anything
+//! `gottailcall`, `structflow`) are not carried; a state exported while one holds anything
 //! reports it in [`HintState::dropped`].
 //!
 //! Every key and every address goes by its space's NAME, resolved again on
