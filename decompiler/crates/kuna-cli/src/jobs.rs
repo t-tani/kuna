@@ -102,7 +102,8 @@ const RUN_RERUN_FAILURES: usize = 16;
 /// refused allocation does, before the worker reaches its first chunk,
 /// `synth:serial` names synthesized structures by the one-worker serial path,
 /// `synth:force` renames no function and `synth:noinstall` makes a worker
-/// refuse the replayed structures.  `<addr>` is a byte address (`0x` hex or
+/// refuse the replayed structures, `reconcile:calls` has the pool reconcile only
+/// the calls and not an export's global types.  `<addr>` is a byte address (`0x` hex or
 /// decimal), or `*` for every target.
 pub(crate) const JOBS_FAULT_ENV: &str = "KUNA_JOBS_FAULT";
 
@@ -1647,9 +1648,11 @@ fn lost_result(t: &TargetSpec, reason: &str) -> FuncResult {
         proto: None,
         emitted_c_name: None,
         call_declarations: Vec::new(),
+        registers: Vec::new(),
         callwide_prototypes: Vec::new(),
         variables: Vec::new(),
         types: Vec::new(),
+        android_calls: None,
         stack_objects: Vec::new(),
         globals: Vec::new(),
         field_calls: Vec::new(),
@@ -1660,6 +1663,7 @@ fn lost_result(t: &TargetSpec, reason: &str) -> FuncResult {
         ranges: Vec::new(),
         synth: None,
         pointerargs: None,
+        stdarg: false,
         warnings: Vec::new(),
         detail: None,
     }
@@ -1803,6 +1807,10 @@ pub(crate) struct Faults {
     /// `synth:noinstall`: a worker refuses the replayed structures, which is
     /// what a field type it cannot rebuild would do to it.
     synth_noinstall: bool,
+    /// `reconcile:calls`: the pool reconciles only the calls' pointer
+    /// arguments, as it did before an export's global types, so a test can
+    /// show that the pool's global pass is what it checks.
+    calls_only: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1814,6 +1822,11 @@ enum Fault {
 }
 
 impl Faults {
+    /// Whether the pool skips its export's global-type pass (`reconcile:calls`).
+    pub(crate) fn calls_only(&self) -> bool {
+        self.calls_only
+    }
+
     pub(crate) fn from_env() -> Faults {
         std::env::var(JOBS_FAULT_ENV).map(|raw| Faults::parse(&raw).0).unwrap_or_default()
     }
@@ -1856,6 +1869,10 @@ impl Faults {
                     }
                     "synth" if arg == "noinstall" => {
                         faults.synth_noinstall = true;
+                        return Some(());
+                    }
+                    "reconcile" if arg == "calls" => {
+                        faults.calls_only = true;
                         return Some(());
                     }
                     "panic" => Fault::Panic,
@@ -2083,6 +2100,11 @@ mod tests {
             proto: Some("void main(void);".into()),
             emitted_c_name: Some("main_linkage".into()),
             call_declarations: vec!["int external_value(int value);".into()],
+            registers: vec![kuna_decomp::kuna_unitregisters::RegisterDecl {
+                name: "mpidr_el1".into(),
+                size: 8,
+                declaration: "unsigned long mpidr_el1".into(),
+            }],
             callwide_prototypes: vec![kuna_decomp::kuna_callwide::ExportPrototype {
                 name: "proved".into(), entry: 0x401020, signed: true,
                 inputs: vec![true, false], definition: false,
@@ -2131,6 +2153,7 @@ mod tests {
                 definition: "struct mystruct {\n    int a;\n};\n".into(),
                 size: 4,
             }],
+            android_calls: Some(crate::android_calls::sample()),
             stack_objects: vec![kuna_decomp::kuna_stackobjectinfo::StackObjectInfo {
                 id: "object_401004_1".into(),
                 name: "frame_é".into(),
@@ -2178,6 +2201,7 @@ mod tests {
             ranges: vec![(0x401200, 0x401210), (0x401220, 0x401233)],
             synth: None,
             pointerargs: None,
+            stdarg: true,
             warnings: Vec::new(),
             detail: None,
         }
@@ -2193,6 +2217,7 @@ mod tests {
             && a.proto == b.proto
             && a.emitted_c_name == b.emitted_c_name
             && a.call_declarations == b.call_declarations
+            && a.registers == b.registers
             && a.callwide_prototypes == b.callwide_prototypes
             && a.aliases == b.aliases
             && a.object_location == b.object_location
@@ -2200,10 +2225,12 @@ mod tests {
             && a.ranges == b.ranges
             && a.field_calls == b.field_calls
             && a.pointerargs == b.pointerargs
+            && a.stdarg == b.stdarg
             && a.warnings == b.warnings
             && a.synth == b.synth
             && a.line_mappings == b.line_mappings
             && a.globals == b.globals
+            && a.android_calls == b.android_calls
             && a.stack_objects == b.stack_objects
             && a.types.len() == b.types.len()
             && a.types.iter().zip(&b.types).all(|(x, y)| {
@@ -2251,12 +2278,43 @@ mod tests {
             entry: ("ram".into(), a.byte_address),
             parameters: vec![None, Some(kuna_decomp::kuna_pointerargs::Parameter {
                 storage: (("register".into(), 0x38), 8), spelling: "unsigned char *".into(),
+                kind: kuna_decomp::kuna_pointerargs::Kind::BytePointer,
             })],
             calls: vec![kuna_decomp::kuna_pointerargs::Call {
                 callee: ("ram".into(), 0x1000), index: 1,
                 storage: (("register".into(), 0x38), 8), actual: "unsigned long *".into(),
                 position: kuna_decomp::kuna_pointerargs::Position { line: 3, column: 7 },
                 expression: "&v1".into(),
+                site: kuna_decomp::kuna_pointerargs::Site::AddressOf,
+            }]
+            .into_iter()
+            .chain({
+                use kuna_decomp::kuna_pointerargs::{Kind, Site};
+                // One site of every other shape, so a decoder that reads one as
+                // another (an integer value as a pointer one) fails the frame check.
+                [
+                    ("v2", Site::Value(Kind::Integer)),
+                    ("v3", Site::Value(Kind::Pointer)),
+                    ("v4", Site::Value(Kind::BytePointer)),
+                    ("&v5", Site::ByteAddressOf),
+                    ("&v6", Site::AddressNoCasts),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(i, (expression, site))| kuna_decomp::kuna_pointerargs::Call {
+                    callee: ("ram".into(), 0x1000), index: 1,
+                    storage: (("register".into(), 0x38), 8), actual: String::new(),
+                    position: kuna_decomp::kuna_pointerargs::Position { line: 4 + i, column: 7 },
+                    expression: expression.into(),
+                    site,
+                })
+            })
+            .collect(),
+            names: vec![kuna_decomp::kuna_pointerargs::Name {
+                text: "mode".into(),
+                position: kuna_decomp::kuna_pointerargs::Position { line: 4, column: 2 },
+                storage: Some(0x5000),
+                declaration: Some("unsigned short mode".into()),
             }],
         });
         let warning = |address, text: &str, line| {
@@ -2277,9 +2335,11 @@ mod tests {
             proto: None,
             emitted_c_name: None,
             call_declarations: Vec::new(),
+            registers: Vec::new(),
             callwide_prototypes: Vec::new(),
             variables: Vec::new(),
             types: Vec::new(),
+            android_calls: None,
             stack_objects: Vec::new(),
             globals: Vec::new(),
             field_calls: Vec::new(),
@@ -2290,6 +2350,7 @@ mod tests {
             ranges: Vec::new(),
             synth: None,
             pointerargs: None,
+            stdarg: false,
             warnings: Vec::new(),
             detail: None,
         };
@@ -2321,7 +2382,7 @@ mod tests {
     }
 
     #[test]
-    fn result_encoding_matches_the_version_thirteen_wire_layout() {
+    fn result_encoding_matches_the_version_seventeen_wire_layout() {
         let dir = ScratchDir::create().unwrap();
         let path = dir.path().join("wire.bin").to_string_lossy().into_owned();
         let result = FuncResult {
@@ -2334,9 +2395,11 @@ mod tests {
             proto: None,
             emitted_c_name: None,
             call_declarations: Vec::new(),
+            registers: Vec::new(),
             callwide_prototypes: Vec::new(),
             variables: Vec::new(),
             types: Vec::new(),
+            android_calls: None,
             stack_objects: Vec::new(),
             globals: Vec::new(),
             field_calls: Vec::new(),
@@ -2347,11 +2410,12 @@ mod tests {
             ranges: Vec::new(),
             synth: None,
             pointerargs: None,
+            stdarg: false,
             warnings: Vec::new(),
             detail: None,
         };
         let expected = [
-            b"KUNAJOBRES13\x01\x59\0\0\0".as_slice(),
+            b"KUNAJOBRES17\x01\x5e\0\0\0".as_slice(),
             b"\x10\0\0\0\0\0\0\0\x20\0\0\0\0\0\0\0",
             b"\xff\xff\xff\xff\xff\xff\xff\xff",
             b"\x01\0\0\0f\0\x01\x01\0\0\0e\0\0",
@@ -2368,7 +2432,9 @@ mod tests {
             b"\0\0", // synth and pointer arguments
             b"\0\0\0\0", // warnings
             b"\0\0\0\0", // call declarations
+            b"\0\0\0\0", // registers
             b"\0\0\0\0", // callwide prototypes
+            b"\0", // stdarg
         ]
         .concat();
         ResultWriter::create(&path).unwrap().push(&result).unwrap();
@@ -2424,8 +2490,10 @@ mod tests {
             parameters: vec![Some(kuna_decomp::kuna_pointerargs::Parameter {
                 storage: (("register".into(), 0x38), 8),
                 spelling: "unsigned char *".into(),
+                kind: kuna_decomp::kuna_pointerargs::Kind::BytePointer,
             })],
             calls: Vec::new(),
+            names: Vec::new(),
         };
         for (before, warnings, records) in [
             (None, vec![at.clone(), shell.clone()], [at_bytes.as_slice(), &shell_bytes]),
@@ -2832,6 +2900,9 @@ mod tests {
         let (f, rejected) = Faults::parse("synth:serial,synth:force,synth:noinstall,synth:other");
         assert!(f.synth_serial && f.synth_force && f.refuses_synth_install());
         assert_eq!(rejected, vec!["synth:other"]);
+        let (f, rejected) = Faults::parse("reconcile:calls,reconcile:all");
+        assert!(f.calls_only() && !Faults::default().calls_only());
+        assert_eq!(rejected, vec!["reconcile:all"]);
 
         let dir = ScratchDir::create().unwrap();
         Faults::default().before_target(dir.path(), 0x1000);
@@ -2888,9 +2959,11 @@ mod tests {
             proto: None,
             emitted_c_name: None,
             call_declarations: Vec::new(),
+            registers: Vec::new(),
             callwide_prototypes: Vec::new(),
             variables: Vec::new(),
             types: Vec::new(),
+            android_calls: None,
             stack_objects: Vec::new(),
             globals: Vec::new(),
             field_calls: Vec::new(),
@@ -2901,6 +2974,7 @@ mod tests {
             ranges: Vec::new(),
             synth: None,
             pointerargs: None,
+            stdarg: false,
             warnings: Vec::new(),
             detail: None,
         };

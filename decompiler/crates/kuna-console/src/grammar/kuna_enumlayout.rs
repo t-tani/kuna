@@ -30,8 +30,17 @@ impl CParse<'_> {
         if !matches!(self.peek()?, super::PToken::Punct(b':')) {
             return Ok(None);
         }
-        self.next()?;
-        let spec = self.specifier_qualifier_list()?;
+        let colon = self.next()?;
+        // `enum E : 3` in a record is an unnamed bitfield of type `enum E`.
+        if matches!(self.peek()?, super::PToken::Number(_)) {
+            self.push_back(colon);
+            return Ok(None);
+        }
+        let mut layout = super::kuna_recordlayout::Layout::default();
+        let spec = self.specifier_qualifier_list(&mut layout)?;
+        if !layout.is_plain() {
+            return self.layout_error("A packed or aligned enum is not supported");
+        }
         let Some(tp) = spec.type_specifier else {
             return self.syntax_error();
         };

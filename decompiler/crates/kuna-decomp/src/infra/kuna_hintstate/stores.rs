@@ -143,7 +143,9 @@ pub(super) fn scan(arch: &Architecture, sp: &Spaces, enc: &Encoder, h: &mut Hint
         }
     }
     for (&k, v) in &arch.kuna_callret_types {
-        let out = sp.key(k).and_then(|a| Ok((a, StatedRet { at: sp.loc(&v.addr, v.size)?, ty: enc.encode(&v.ct)? })));
+        let out = sp
+            .key(k)
+            .and_then(|a| Ok((a, StatedRet { at: sp.loc(&v.addr, v.size)?, ty: enc.encode(&v.ct)?, made: v.made })));
         match out {
             Ok((a, v)) => {
                 h.callret.insert(a, v);
@@ -213,6 +215,8 @@ fn proto_out(sp: &Spaces, enc: &Encoder, r: &RecoveredTypes) -> Result<ProtoType
         vararg_tail: r.vararg_tail.iter().map(|a| sp.addr(a)).collect::<Result<_, _>>()?,
         reads: sp.locs(&r.reads)?,
         passes: sp.locs(&r.passes)?,
+        priors: r.priors.iter().map(typed).collect::<Result<_, _>>()?,
+        made: r.made.clone(),
     })
 }
 
@@ -322,6 +326,7 @@ fn voidret_out(sp: &Spaces, l: &crate::kuna_voidret::Ledger) -> Result<VoidRet, 
         words: sp.map(&l.words, |(a, s, b)| Ok((sp.loc(a, *s)?, *b)))?,
         wide: loc(&l.wide)?,
         wide_due: sp.set(&l.wide_due)?,
+        unsettled: sp.set(&l.unsettled)?,
     })
 }
 
@@ -367,6 +372,7 @@ fn voidret_in(sp: &Spaces, v: &VoidRet) -> KunaResult<crate::kuna_voidret::Ledge
         })?,
         wide: loc(&v.wide)?,
         wide_due: sp.set_in(&v.wide_due)?,
+        unsettled: sp.set_in(&v.unsettled)?,
     })
 }
 
@@ -507,6 +513,8 @@ pub(super) fn build(
                 vararg_tail: p.vararg_tail.iter().map(|a| sp.addr_in(a)).collect::<KunaResult<_>>()?,
                 reads: sp.locs_in(&p.reads)?,
                 passes: sp.locs_in(&p.passes)?,
+                priors: p.priors.iter().map(typed).collect::<KunaResult<_>>()?,
+                made: p.made.clone(),
             };
             Ok((sp.key_in(a)?, Rc::new(r)))
         })
@@ -516,7 +524,7 @@ pub(super) fn build(
         .iter()
         .map(|(a, v)| {
             let (addr, size) = sp.loc_in(&v.at)?;
-            Ok((sp.key_in(a)?, Rc::new(StatedReturn { addr, size, ct: ty(&v.ty)? })))
+            Ok((sp.key_in(a)?, Rc::new(StatedReturn { addr, size, ct: ty(&v.ty)?, made: v.made })))
         })
         .collect::<KunaResult<_>>()?;
     let refused = h.refused.iter().map(|(c, e)| Ok((sp.key_in(c)?, sp.key_in(e)?))).collect::<KunaResult<_>>()?;
@@ -594,6 +602,8 @@ fn park_in(
             .collect::<KunaResult<_>>()?,
         kuna_library_names: None,
         kuna_library_table: p.library_table,
+        // Evidence a declaration carries; a park is recovery's.
+        void_prototype_source: None,
     };
     Ok((sp.key_in(a)?, addr, pieces, model))
 }

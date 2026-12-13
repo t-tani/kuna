@@ -5,6 +5,7 @@
 use crate::common;
 use common::process;
 use std::process::Command;
+use crate::common::process::Capped;
 
 const FUNCS: &str = "go,go16,gomixed,narrow,opened,wide";
 
@@ -61,7 +62,7 @@ fn character_code_arrays_round_trip_beside_one_character_literals() {
                     .arg(&exe)
                     .arg(&src)
                     .arg(&harness)
-                    .output()
+                    .capped_output()
                     .expect("spawn the C compiler");
                 assert!(
                     out.status.success(),
@@ -92,7 +93,7 @@ fn stripped_character_code_arrays_are_not_one_character_strings() {
         assert_eq!(code, 0, "{fixture}: {stderr}");
         assert!(!printed.contains("\"h\""), "{fixture}: an array prints as \"h\":\n{printed}");
         assert_eq!(
-            printed.matches("(\"A\",").count(),
+            printed.matches("(\"A\",").count() + printed.matches(")\"A\",").count(),
             1,
             "{fixture}: only `mixed` may still print as \"A\":\n{printed}"
         );

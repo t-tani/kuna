@@ -365,7 +365,7 @@ pub fn indirect_self(data: &Funcdata, idx: int4, slot: int4, addr: &Address, siz
 
 /// Is the target of the indirect call `op` a slot loaded through `obj`'s
 /// own first word, its isa: `obj->isa[k]`, a method dispatched on `obj`?
-fn dispatches_on(data: &Funcdata, op: OpId, obj: crate::context::VarnodeId) -> bool {
+pub(crate) fn dispatches_on(data: &Funcdata, op: OpId, obj: crate::context::VarnodeId) -> bool {
     let def = |v: crate::context::VarnodeId| {
         data.vbank().get(v).and_then(|v| v.get_def()).and_then(|d| data.obank().get(d))
     };
@@ -618,6 +618,10 @@ pub fn seed_self_readers(arch: &mut crate::architecture::Architecture, data: &mu
         if !(call.proto().has_model() && is_swift(call.proto().model()))
             && !crate::kuna_roles::of_call(data.get_arch(), call).swift_named
         {
+            continue;
+        }
+        // An import's address slot holds data, so nothing is seen of its body.
+        if arch.kuna_is_import_slot(&entry) {
             continue;
         }
         let key = (code.get_index(), entry.get_offset());

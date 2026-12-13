@@ -79,6 +79,8 @@ mod tests {
             is_call: false,
             is_terminal: false,
             fall_through: Some(4),
+            post_call_branches: false,
+            call_count: 0,
             flows: Vec::new(),
             mnemonic: mnemonic.into(),
             operands: operands.to_string(),

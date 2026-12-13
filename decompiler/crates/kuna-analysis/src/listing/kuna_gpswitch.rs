@@ -236,6 +236,9 @@ impl<'a> MipsTables<'a> {
             next_table: None,
             gp: Some(&self.gp),
             entry: self.entry.get(),
+            entered: None,
+            drained: false,
+            within: None,
         };
         let read = register_targets(
             translate, code_space, self.data_space.as_ref(), decoded, from, &branch, self.pool, exec, &reach,

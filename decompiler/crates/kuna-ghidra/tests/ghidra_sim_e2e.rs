@@ -62,6 +62,13 @@ use ghidra_sim::{
     ParsedDoc, SessionTrace, QUERY_COMMAND_IDS,
 };
 
+#[test]
+fn ghidra_sim_cli_oracle_resolves_small_ppc32_imports_at_load() {
+    let binary = repo_root().join("decompiler/crates/kuna-cli/tests/fixtures/ppc32-pic-abi.elf");
+    let oracle = SimOracle::bootstrap(&binary);
+    assert_eq!(oracle.prog.function_named_at(0x1800).as_deref(), Some("extra"));
+}
+
 /// One driven ghidra-mode session over a vendored ELF.
 struct SessionRun {
     oracle: SimOracle,
@@ -119,8 +126,8 @@ fn run_session_config(
 
     let tspec = generate_tspec(&oracle.manager, oracle.big_endian, oracle.unique_base);
     let lang_dir = repo_root().join("specs/Ghidra/Processors/x86/data/languages");
-    let pspec = std::fs::read(lang_dir.join("x86-64.pspec")).expect("vendored x86-64.pspec");
-    let cspec = std::fs::read(lang_dir.join(&oracle.cspec)).expect("vendored x86-64 cspec");
+    let pspec = std::fs::read(lang_dir.join(&oracle.pspec)).expect("vendored x86 pspec");
+    let cspec = std::fs::read(lang_dir.join(&oracle.cspec)).expect("vendored x86 cspec");
     // Phase 3 decodes the wire corespec for real: send the default-mirroring
     // full set so the ghidra-mode factory matches the oracle's (same hash ids).
     let coretypes: &[u8] = ghidra_sim::DEFAULT_CORETYPES_XML;
@@ -300,6 +307,7 @@ fn assert_structure(run: &SessionRun) {
         );
         // ---- Phase 4: the full-response children + the Java hard-throw traps.
         ghidra_sim::assert_phase4_traps(parsed, &format!("target #{i}"));
+        ghidra_sim::assert_call_names_resolve(parsed, &format!("target #{i}"));
         let symbols = parsed
             .localdb
             .as_ref()
@@ -559,7 +567,10 @@ const PIN_FAILLOG_DIFF_CEILING: [f64; 3] = [0.09, 0.12, 0.15];
 // sub_3ad0 92 -> 91 with `dedupitetail latch` on by default: the `--root` scan's
 // two copies of `i < argc` join into one latch, so the loop is one `do` loop with
 // the option tests inside instead of a `while( true )` nested in it.
-const PIN_FAILLOG_C_LINES: [usize; 3] = [279, 34, 91];
+// sub_2620 279 -> 305 and sub_3ad0 91 -> 102 with `typemerge evident` by
+// default: values the upstream merge joined only because they share a type
+// print as locals of their own, and each new local adds a declaration line.
+const PIN_FAILLOG_C_LINES: [usize; 3] = [305, 34, 102];
 // Tokens Java's `getC()` cleaner REWRITES (`IllegalCharCppTransformer`).
 // Phase 3 measured 57/10/24 (whole rendered declarators like
 // `"unsigned long *"` as single `<type>` tokens, received by scripts/exports
@@ -630,8 +641,12 @@ const PIN_FAILLOG_VARDECL_UNRESOLVED: [usize; 3] = [0, 0, 0];
 // inside it, so the function is decompiled a second time without the join to
 // compare gotos (the joined form keeps fewer), and that second decompile re-asks
 // the p-code of instructions this session had already decoded.
-const PIN_FAILLOG_GETPCODE_TOTAL: u64 = 2382;
-const PIN_FAILLOG_DECODED_INSTS: usize = 1048;
+// (kuna `callkeep`) RAISED the total 2382 -> 2388 and the DISTINCT count
+// 1048 -> 1049, with every rendered pin above it unchanged. A callee whose own
+// walk stopped at a returning call has its call tree read, past those calls,
+// until a body writes the return storage: one instruction no earlier probe read.
+const PIN_FAILLOG_GETPCODE_TOTAL: u64 = 2388;
+const PIN_FAILLOG_DECODED_INSTS: usize = 1049;
 // Whole-session getMappedSymbols traffic: Phase 2 pinned this at 0 (the
 // providers did not exist); Phase 3 pins the real query-through traffic —
 // every distinct global address the pipeline probes, answered once (holes and
@@ -640,7 +655,12 @@ const PIN_FAILLOG_DECODED_INSTS: usize = 1048;
 // strrchr and __ctype_b_loc recur after flushNative; strcmp,
 // __explicit_bzero_chk and fseeko are queried once. The rendered-C and
 // instruction-query pins above stay unchanged.
-const PIN_FAILLOG_GETMAPPED_TOTAL: u64 = 1455;
+// (kuna `tailcalljump` import stubs) RAISED the total 1455 -> 1530, with every
+// rendered and instruction-query pin above unchanged. A conditional jump in a
+// function with no declared extent asks whether its target is a known function
+// entry, an import stub it would call, and each target no earlier probe asked
+// is one query. A target that is not an entry is never decoded.
+const PIN_FAILLOG_GETMAPPED_TOTAL: u64 = 1530;
 
 /// The CLI arm of the differential runs `formatstring off` and `libcnames off`,
 /// like for like with the wire session (see `PIN_FAILLOG_DIFF_FLOOR`).
@@ -1632,4 +1652,258 @@ fn ghidra_sim_home_slot_store_survives_a_declared_callee() {
     let c = &run.docs[0].c_text;
     assert!(c.contains("local_res18[0] = worker_proc;"), "the store into the home slot is gone:\n{c}");
     assert!(c.contains("consume(local_res18);"), "the call is not passed the slot by name:\n{c}");
+}
+
+/// Java states each callee's pop as the `<prototype extrapop>` of its answer:
+/// the purge Ghidra's analysis read off the callee's `ret n`, plus 4. The
+/// x86-32 Windows models leave their own extrapop unknown, so that value is
+/// the only word on how far each call moves the stack pointer, whether the
+/// signature is an unlocked `SourceType.DEFAULT` one (`inner`, `outer8`) or a
+/// locked one that declares fewer stack parameters than the callee pops
+/// (`lookup`, one parameter under `ret 8`).
+#[test]
+fn ghidra_sim_x86_callee_pops_come_from_the_host() {
+    let binary = repo_root().join("decompiler/crates/kuna-analysis/tests/fixtures/hostpop_pe_i386.exe");
+    let run = run_session_with(&binary, &["sub_401000", "sub_4010b0"], |oracle| {
+        oracle.pspec = "x86.pspec".to_string();
+        oracle.cspec = "x86win.cspec".to_string();
+        for (entry, extrapop) in [(0x401070, 8), (0x401080, 0x24), (0x4010b0, 0x10), (0x401100, 0xc)] {
+            oracle.extrapop_overrides.insert(entry, extrapop);
+        }
+        let types = oracle.prog.arch().types();
+        let uint = types.get_base(4, kuna_decomp::dtype::type_metatype::TYPE_UINT).unwrap();
+        let float = types.get_base(4, kuna_decomp::dtype::type_metatype::TYPE_FLOAT).unwrap();
+        oracle.callee_pieces.insert(
+            0x401100,
+            kuna_decomp::fspec::PrototypePieces {
+                name: "lookup".into(),
+                outtype: Some(Rc::clone(&uint)),
+                intypes: vec![Rc::clone(&uint)],
+                innames: vec!["param_1".into()],
+                first_var_arg_slot: -1,
+                ..Default::default()
+            },
+        );
+        oracle.callee_pieces.insert(
+            0x4010b0,
+            kuna_decomp::fspec::PrototypePieces {
+                name: "point_in".into(),
+                outtype: Some(Rc::clone(&uint)),
+                intypes: vec![uint, Rc::clone(&float), float],
+                innames: vec!["id".into(), "x".into(), "y".into()],
+                first_var_arg_slot: -1,
+                ..Default::default()
+            },
+        );
+    });
+    assert_structure(&run);
+    // inner pops its one argument; outer8's last three were pushed before it.
+    // inner and outer8 read ECX, so each takes `this` first.
+    let nested = &run.docs[0].c_text;
+    assert!(nested.contains("v2 = sub_401070(a0,&v3);"), "inner takes outer8's pushes:\n{nested}");
+    assert!(
+        nested.contains("return sub_401080(v1,(int)a0 + 0x164,a2,0xd0198,a0,v2,v4,v5,v6);"),
+        "outer8 loses its arguments or reads p a slot low:\n{nested}"
+    );
+    // lookup pops 8 under a one-parameter signature, so x and y stay in place.
+    let point_in = &run.docs[1].c_text;
+    assert!(point_in.contains("sub_401100(id)"), "{point_in}");
+    assert!(
+        point_in.contains("(!(x < *v1))) && (!(y < v1[1]))"),
+        "x and y are read a slot low after lookup:\n{point_in}"
+    );
+}
+
+/// Ghidra's pop for a callee is a fallback. `inner` is served a purge of 0
+/// (Ghidra reading a first `ret` that is not the exit); its own `ret 4`
+/// proves 8, and that wins. `opaque` jumps through a pointer, so no walk
+/// settles it, and it is served the `__cdecl` default of 4 though it pops 8:
+/// `joined`'s two paths meet level only if it popped them, and that
+/// statement of the caller's own stack overrules the host. `delphi`, declared
+/// with its two parameters, returns through a pushed continuation before its
+/// `ret 8` and is served the purge of 0 Ghidra reads off that first `ret`: that
+/// `ret` states no pop, so the declaration's 8 stands.
+#[test]
+fn ghidra_sim_x86_host_pops_yield_to_the_callee_and_the_caller() {
+    let binary = repo_root().join("decompiler/crates/kuna-analysis/tests/fixtures/hostpop_pe_i386.exe");
+    let run = run_session_with(&binary, &["sub_401000", "sub_401160", "sub_4011c0"], |oracle| {
+        oracle.pspec = "x86.pspec".to_string();
+        oracle.cspec = "x86win.cspec".to_string();
+        for (entry, extrapop) in [(0x401070, 4), (0x401080, 0x24), (0x401150, 4), (0x4011a0, 4)] {
+            oracle.extrapop_overrides.insert(entry, extrapop);
+        }
+        let int = oracle.prog.arch().types().get_base(4, kuna_decomp::dtype::type_metatype::TYPE_INT).unwrap();
+        oracle.callee_pieces.insert(
+            0x4011a0,
+            kuna_decomp::fspec::PrototypePieces {
+                name: "delphi".into(),
+                outtype: Some(Rc::clone(&int)),
+                intypes: vec![Rc::clone(&int), int],
+                innames: vec!["a".into(), "b".into()],
+                first_var_arg_slot: -1,
+                ..Default::default()
+            },
+        );
+    });
+    assert_structure(&run);
+    let nested = &run.docs[0].c_text;
+    assert!(nested.contains("v2 = sub_401070(a0,&v3);"), "inner keeps the host's pop:\n{nested}");
+    assert!(
+        nested.contains("return sub_401080(v1,(int)a0 + 0x164,a2,0xd0198,a0,v2,v4,v5,v6);"),
+        "outer8 reads its arguments a slot off:\n{nested}"
+    );
+    let joined = &run.docs[1].c_text;
+    assert!(joined.contains("sub_401150(1,2);"), "opaque loses its arguments:\n{joined}");
+    assert!(joined.contains("return a0;"), "the argument is read a slot off after opaque:\n{joined}");
+    let after = &run.docs[2].c_text;
+    assert!(after.contains("sub_4011a0(1,2);"), "delphi loses its arguments:\n{after}");
+    assert!(after.contains("return a0;"), "the argument is read a slot off after delphi:\n{after}");
+}
+
+/// Where kuna proves no pop, Ghidra's places the call. MinGW's `clear` calls
+/// the msvcrt import `puts`, so its walk settles nothing, and `add_cache`'s
+/// paths meet after it without stating the stack: Ghidra's 4 (its plain
+/// `ret`) leaves `ptr` where `copy` reads it.
+#[test]
+fn ghidra_sim_x86_host_pop_places_a_call_kuna_cannot_settle() {
+    let binary = repo_root().join("decompiler/crates/kuna-analysis/tests/fixtures/dwarfpop_mingw_pe_i386.exe");
+    let run = run_session_with(&binary, &["add_cache"], |oracle| {
+        oracle.pspec = "x86.pspec".to_string();
+        oracle.cspec = "x86win.cspec".to_string();
+        // clear and copy, each a plain `ret`.
+        for entry in [0x401050, 0x4010a0] {
+            oracle.extrapop_overrides.insert(entry, 4);
+        }
+    });
+    assert_structure(&run);
+    let add_cache = &run.docs[0].c_text;
+    assert!(add_cache.contains("_copy(dst,ptr,len);"), "copy reads a stale slot after clear:\n{add_cache}");
+}
+
+/// Java sends a component ordinal for a bitfield, including fields sharing a byte.
+fn host_bitfields(oracle: &mut SimOracle, name: &str, fields: &[(&str, i64, i64, i64)]) -> u64 {
+    use kuna_base::address::ATTRIB_FIRST;
+    use kuna_base::marshal::{ATTRIB_ID, ATTRIB_METATYPE, ATTRIB_NAME, ATTRIB_OFFSET, ATTRIB_SIZE};
+    use kuna_decomp::prettyprint::ids::{ELEM_BITFIELD, ELEM_TYPE};
+
+    let host = oracle.prog.arch().types().find_by_name(name).unwrap().unwrap();
+    let id = host.get_unsized_id().unwrap();
+    let mut body = Vec::new();
+    let mut e = PackedEncode::new(&mut body);
+    e.open_element(&ELEM_TYPE);
+    e.write_string(&ATTRIB_NAME, name.as_bytes());
+    e.write_unsigned_integer(&ATTRIB_ID, id);
+    e.write_string(&ATTRIB_METATYPE, b"struct");
+    e.write_signed_integer(&ATTRIB_SIZE, i64::from(host.get_size()));
+    for (ordinal, &(name, offset, first, width)) in fields.iter().enumerate() {
+        e.open_element(&ELEM_BITFIELD);
+        e.write_string(&ATTRIB_NAME, name.as_bytes());
+        e.write_signed_integer(&ATTRIB_ID, ordinal as i64);
+        e.write_signed_integer(&ATTRIB_OFFSET, offset);
+        e.write_signed_integer(&ATTRIB_FIRST, first);
+        e.write_signed_integer(&ATTRIB_SIZE, width);
+        e.open_element(&ELEM_TYPE);
+        e.write_string(&ATTRIB_METATYPE, b"uint");
+        e.write_signed_integer(&ATTRIB_SIZE, 4);
+        e.close_element(&ELEM_TYPE);
+        e.close_element(&ELEM_BITFIELD);
+    }
+    e.close_element(&ELEM_TYPE);
+    oracle.type_overrides.insert(name.to_owned(), body);
+    id
+}
+
+fn assert_bitfield_token(payload: &[u8], owner: &str, id: u64, ordinal: i64) {
+    use kuna_base::marshal::{ATTRIB_ID, ATTRIB_NAME};
+    use kuna_decomp::prettyprint::ids::{ATTRIB_OFF, ELEM_BITFIELD};
+    let mut prefix = Vec::new();
+    let mut e = PackedEncode::new(&mut prefix);
+    e.open_element(&ELEM_BITFIELD);
+    e.write_string(&ATTRIB_NAME, owner.as_bytes());
+    e.write_unsigned_integer(&ATTRIB_ID, id);
+    e.write_signed_integer(&ATTRIB_OFF, ordinal);
+    assert!(payload.windows(prefix.len()).any(|w| w == prefix), "{owner} component {ordinal}");
+}
+
+#[test]
+fn host_bitfield_read_emits_its_member_and_component_ordinal() {
+    let binary = repo_root().join("decompiler/crates/kuna-analysis/tests/fixtures/dwarf_bitfields_x86_64.o");
+    let mut id = 0;
+    let run = run_session_with(&binary, &["get_c"], |oracle| {
+        id = host_bitfields(oracle, "spill", &[("a", 0, 0, 6), ("c", 0, 6, 4), ("d", 1, 2, 6)]);
+    });
+    let body = &run.docs[0].c_text;
+    assert!(body.contains("->c"), "{body}");
+    assert_bitfield_token(&run.payloads[0], "spill", id, 1);
+    assert_eq!(run.payloads[0], run.repeat_payload, "bitfield recovery changed after flush");
+}
+
+#[test]
+fn whole_object_read_and_store_select_the_nested_bitfield() {
+    let binary = repo_root().join("tests/fixtures/bitfield-byte-pull/nested-dwarf4.o");
+    let mut id = 0;
+    let cases = [
+        ("nested_wide", "returnp->inner.flag"),
+        ("change_wide", "p->inner.flag="),
+        ("nested_value_wide", "returnp.inner.flag"),
+        ("first_read", "returnp->inner.flag"),
+        ("first_write", "p->inner.flag="),
+        ("indexed_read", "returnp[i].inner.flag"),
+        ("returned_read", "returnsnapshotp.inner.w.flag"),
+        ("wrapped_value", "returnp.inner.w.flag"),
+        ("small_return", "returnsmall_snapshotp.w.flag"),
+        ("saved_return", ".flag"),
+        ("shared_pointer", "p->inner"),
+        ("saved_fields", "p->inner"),
+        ("narrowed", "shortsnapshotp.first"),
+        ("saved_wrapper", ".w.flag"),
+    ];
+    let names: Vec<_> = cases.iter().map(|(name, _)| *name).collect();
+    let run = run_session_with(&binary, &names, |oracle| {
+        id = host_bitfields(oracle, "Inner", &[("low", 0, 0, 2), ("flag", 0, 2, 1), ("high", 0, 3, 29)]);
+    });
+    for (i, doc) in run.docs.iter().enumerate() {
+        let text = doc.c_text.replace(['(', ')', ' '], "");
+        assert!(text.contains(cases[i].1), "{}", doc.c_text);
+        if cases[i].0 == "narrowed" {
+            continue;
+        }
+        assert_bitfield_token(&run.payloads[i], "Inner", id, 1);
+        match cases[i].0 {
+            "saved_return" => assert_eq!(doc.c_text.matches("observe(").count(), 1, "{}", doc.c_text),
+            "shared_pointer" => assert_bitfield_token(&run.payloads[i], "Inner", id, 0),
+            "saved_wrapper" => {
+                assert_eq!(doc.c_text.matches("small_snapshot(").count(), 1, "{}", doc.c_text);
+                assert!(!doc.c_text.contains("(Wrap)") && !doc.c_text.contains("(Inner)"), "{}", doc.c_text);
+            }
+            "saved_fields" => {
+                assert_bitfield_token(&run.payloads[i], "Inner", id, 0);
+                let (reads, after_store) = text.split_once("p->inner.w.flag=n;").expect(&doc.c_text);
+                let (assignment, reads) = reads.split_once("=&p->inner.w;").expect(&doc.c_text);
+                let pointer = assignment.lines().last().unwrap();
+                assert!(reads.contains(&format!("={pointer}->low;")), "{}", doc.c_text);
+                assert!(reads.contains(&format!("={pointer}->flag;")), "{}", doc.c_text);
+                assert!(after_store.contains("return"), "{}", doc.c_text);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// registerProgram names the language from the sent pspec and cspec, so a pass
+/// gated on `x86:LE:64:` runs in Ghidra mode while the wire still answers the
+/// slot number: `floatlane` returns the low lane of `xmm0` as a `float`. With
+/// the slot number as the language, `narrow` returned `SUB168` of a 16-byte
+/// `xmm0` as an `unsigned long`.
+#[test]
+fn ghidra_sim_target_passes_run_on_the_resolved_language() {
+    let binary =
+        repo_root().join("decompiler/crates/kuna-analysis/tests/fixtures/floatlane_calls_x86_64.o");
+    let run = run_session(&binary, &["narrow", "fromint"]);
+    assert_structure(&run);
+    let (narrow, fromint) = (&run.docs[0].c_text, &run.docs[1].c_text);
+    assert!(narrow.contains("float narrow(double *a0)"), "{narrow}");
+    assert!(narrow.contains("return (float)*a0;"), "{narrow}");
+    assert!(fromint.contains("float fromint(int a0)"), "{fromint}");
+    assert!(!narrow.contains("SUB168") && !fromint.contains("SUB168"), "{narrow}\n{fromint}");
 }

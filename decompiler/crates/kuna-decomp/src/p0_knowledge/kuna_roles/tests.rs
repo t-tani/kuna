@@ -102,4 +102,9 @@ fn each_family_reads_its_predicate() {
     assert!(Role::of_name("_objc_msgSend$count").objc_selector_stub);
     // The placeholder of an unnamed function counts as a Swift name.
     assert!(Role::of_name("sub_1000").swift_named);
+    assert!(Role::of_name("my_printf_wrapper").printf_like && !Role::of_name("my_printf_wrapper").scanf_like);
+    assert!(Role::of_name("__errno_location").libc_locator);
+    assert_eq!(Role::of_name("__overflow").stdio_slow_path, Some(crate::kuna_stdiomacro::Kind::Put));
+    assert_eq!(Role::of_name("__uflow").stdio_slow_path, Some(crate::kuna_stdiomacro::Kind::Get));
+    assert!(Role::of_name("va_start").stdarg_name && !Role::of_name("va_start_x").stdarg_name);
 }

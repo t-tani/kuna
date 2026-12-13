@@ -27,6 +27,43 @@ moves as a single is also typed `float`. Words read only as integers, such as a
 double handed to a base-AAPCS helper in core registers, are left as
 `armfloatreturn` alone leaves them (`kuna_armfloatargs.rs (single_move)`).
 
+A double the code hands on whole in a core register pair is one input typed
+`double` (`kuna_vfpcorepair.rs`). The doubleword `vmov r2,r3,d0` reads `d0`
+whole to give a variadic callee or a base-PCS helper its double in `r2:r3`, but
+heritage refines `d0` into `s0` and `s1`, and copy propagation leaves the call
+reading the two words as its arguments. Two floats moved one by one, or with the
+two-singles `vmov r2,r3,s0,s1`, end in the same IR, so `ActionFuncLink` notes,
+from the raw p-code, each instruction that writes a core register's word pair
+from one d register read whole (`kuna_vfpcorepair.rs (note_moves)`). When the
+two words of a noted d register are read only by one call, as the low and high
+registers of an aligned pair (`r0:r1` or `r2:r3`) that the noted instruction
+wrote, they are joined into the d register, and the rule that splits a
+d-register input read only in halves keeps that input whole.
+`show2(int n, double d) { consume("%d %lf", n, d); }` then takes
+`(double, unsigned int)`, and a caller that forwards both passes both. The call
+keeps its two words, because the same instructions hand a double's bits to a
+64-bit integer parameter (`hash64(bits(d))`). Little-endian images only.
+
+A whole d-register input that a printf-style call takes in a stack argument
+slot for a floating conversion is one input typed `double`
+(`kuna_vfpstackvararg.rs`). The base standard passes a variadic double on the
+stack when the core register its aligned pair would start at is taken:
+`show(int n, double d) { printf("n=%d v=%lf\n", n, d); }` stores `d0` with
+`vstr d0,[sp]` for `__printf_chk(2, fmt, n, d)`. That 8-byte store is the
+input's only use, so it took the integer type of the store. The store does not
+say the register held a double, since a NEON vector or a double's bits handed
+to `%llx` reach the slot the same way; the call's format string does. The call
+is read as `varargformat` reads one: a locked `...` prototype whose last named
+parameter is a `char *`, not a scanf, and a constant format whose bytes cannot
+change, so a format in writable data is no evidence. Its conversions are laid
+out by the soft-float model after the named parameters, and the input is a
+double when the conversion that lands on its slot is `%a`, `%e`, `%f` or `%g`.
+A format with positional `%N$` or a conversion the reading does not know says
+nothing. The slot must take one 8-byte input: two floats packed into it stay two
+parameters. A register the function also reads in part as a float keeps that
+reading. A caller that computes the double then passes it; a callee nothing
+describes does not take the stack slot at all.
+
 An 8-byte VFP input that no reader takes as a double is not a parameter
 (`kuna_armfloatargs.rs (stray_vector_input)`): followed through copies, merges
 and bitwise lane edits, its value reaches only its own low word and vector user
@@ -36,6 +73,26 @@ loads (`it ls; vldr.ls s0,[r2]` beside a call that writes `d0` on the other
 path) leave such a read of the incoming register on paths the code never runs:
 libwebp's NEON transforms and `GetEntropyUnrefined_C` otherwise take an
 `unsigned long long` first parameter.
+
+A copy of the incoming value into memory is a store of the whole double, for
+this rule and for the rule that takes a d-register read only through its two
+words as two words (`kuna_armfloatreturn.rs (in_memory)`). A store to an
+address the function resolves, such as `vstr d0,[r3]` with r3 the address of a
+global, becomes a copy of the register into that global or into an
+address-taken local, and nothing in the function need read that location
+again. `void put_g(double v) { g = v; }` keeps its parameter instead of reading
+an uninitialized `d0`, and glibc's compatibility `totalorder(double, double)`,
+which stores both doubles to the stack and passes their addresses to a call,
+keeps both: the call's effect on that memory still carries the copied value.
+So does a volatile write of the incoming value, and a store after a forward
+merge, such as `g = c ? a : b` or `if (c) v = 0.5; g = v;`, where the incoming
+double reaches memory on the path that keeps it. A store reached only through
+a lane edit, or through a merge around a loop (a merge whose block dominates
+one of its predecessors, `kuna_armfloatreturn.rs (loop_merge)`), is no such
+store: glibc's `printf_size` writes `d5` only in a loop and stores it only on
+the paths where the loop ran, so the incoming `d5` reaches the store only on a
+path that never runs, and is not a parameter. A symbol mapped onto a register
+is not memory.
 
 The AAPCS-VFP back-fill slot is not a parameter. When a single-precision
 parameter fills the low half of a d-register and every later VFP parameter is a
@@ -455,9 +512,9 @@ The first is a **declaration that names its convention** — `--assert 'prototyp
 <func> void * __stdcall f(...)'` and the console `map prototype` / `parse line
 extern` behind it (00 §0.2). The parser only classifies an identifier as a
 convention because the registry names it, so the resolution cannot fail: the
-resolved `ProtoModel` is recorded against the function
+resolved `ProtoModel` is recorded against its entry, or by name while unresolved
 (`decompiler/crates/kuna-decomp/src/infra/architecture.rs
-(Architecture::set_function_prototype_model)`) and used in both directions. The
+(Architecture::set_explicit_prototype_model_at)`) and used in both directions. The
 function's own prototype is seeded under it rather than under `defaultfp`, and
 the prototype-bearing `TypeCode` the declaration locks onto the symbol is built
 under it too — which is the copy a CALLER reads (`ArchContext::query_callee_proto`
@@ -476,10 +533,9 @@ before it failed with "Unknown prototype model". The demangler assigns a model
 automatically only for an MSVC name, which states its convention (`msvcsig`,
 01): the model is recorded against the function's entry ADDRESS
 (`decompiler/crates/kuna-decomp/src/infra/architecture.rs
-(Architecture::set_function_prototype_model_at)`), because the name-keyed record
-above is shared by every function of one spelling and an MSVC import set carries
+(Architecture::set_function_prototype_model_at)`), because an MSVC import set can carry
 overloads (`Arr::Arr()` and `Arr::Arr(class Arr const &)`); a name-keyed
-declaration for the same function still wins at the join. Its `TypeCode` lock may
+declaration takes precedence over a demangled model. An explicit convention at the entry takes precedence over both. Its `TypeCode` lock may
 declare the inputs only — a constructor states no return type — and such pieces
 (no `outtype`, no explicit output storage) build a prototype whose output is laid
 out as `void` and left unlocked, the same reading `seed_locked_from_pieces` gives
@@ -665,6 +721,28 @@ single-slot entry, or any other value, fails the `<pentry>` decode
 (`kuna_stackparamalign.rs (decode)`), which drops the model like any other
 malformed `<pentry>`. Every other cspec keeps the upstream rounding.
 
+On a big-endian stack slot wider than the value, upstream right-justifies the
+value. The kuna `<pentry floatleft="true">` attribute instead puts a
+floating-point value at the slot's low address in either byte order
+(`fspec.rs (ParamEntry::justify_right_for)`). The attribute applies to the
+fallback walk, direct stack assignment, and stack spills from both
+single-class and dual-class joins.
+Integers keep the entry's justification. Like `stackalign`, the attribute is
+valid only on an aligned stack entry; `false` is the default, and any other
+value fails the decode (`kuna_stackparamalign.rs (decode)`).
+`mips64_32_n32.cspec` sets it. GCC stores a `float` that N32 passes on the
+stack at the start of its eight-byte slot in both byte orders, and an `int`
+after it at SP+12 on big-endian.
+
+Generic R6 O32 and O64 pass structure and union results through a pointer
+in `a0`, including results smaller than one register. The pointer consumes
+the leading integer slot. Following floats use the integer sequence, with
+an O32 double aligned to an even word. For scalar returns, O64 groups
+`f12/a0` and `f13/a1` as alternative locations at the same positions.
+An undeclared callee can therefore recover a forwarded float from either
+leading FP register. A declared variadic O64 callee takes its fixed and
+optional floats in the integer sequence.
+
 The bundled AArch64 cspecs (`AARCH64.cspec`, `AARCH64_apple.cspec` and
 `AARCH64_win.cspec`) never split an argument wider than one general register
 between x7 and the stack. AAPCS64 passes such an argument wholly in registers
@@ -749,11 +827,16 @@ return pointer. The `float-field-struct` filter applies field-count and size
 limits without recursive flattening and excludes structs containing integer
 bitfields. Their ordinary direct double fields still use FPR argument slots;
 the mixed aggregate return uses GPRs. `join_per_primitive directfields="true"`
-allocates each direct field and preserves its declared offset, including internal
-and trailing padding. Zero join pieces represent unspecified padding without
-inventing a physical register dependency; heritage discards writes to them.
-This form is restricted
-to output resources. The opt-in implementation is in
+allocates each direct field its own register and preserves its declared offset,
+including internal and trailing padding. A floating field takes the floating
+class and any other field the action's `storage` class, general when absent
+(`kuna_aggregateabi.rs (assign_fields)`). The join succeeds only when every field
+gets a register: a field no free register of its class can hold, or one the
+fallback would place on the stack, fails the rule without consuming anything, so
+the next rule applies. Zero join pieces represent unspecified padding without
+inventing a physical register dependency; heritage discards writes to them and
+reads them as constants, so the form serves argument and output resources alike.
+The opt-in implementation is in
 `decompiler/crates/kuna-decomp/src/p4_calls/kuna_aggregateabi.rs`. N32 preserves even f20..f30 and N64 preserves
 f24..f31; other FPRs and v0/v1 are call-clobbered. Original GCC 7.3 and 4.7
 fixtures cover both hard-float ABIs without a compiler dependency in CI.
@@ -765,12 +848,70 @@ compiler IDs through one table
 (`decompiler/crates/kuna-decomp/src/p1_partition/kuna_octeonid.rs (hard_float)`),
 so two IDs naming the same compiler spec cannot disagree.
 
+The RISC-V hard-float models (`riscv64-fp.cspec` for lp64d, `riscv32-fp.cspec`
+for ilp32d) follow the psABI hardware floating-point convention for small
+structures, which classifies a structure field by field rather than by
+register-sized chunk. After the homogeneous-float-aggregate rule, both list two
+direct-field rules for arguments and results alike. `float-field-struct` with
+`maxprimitives="2"` passes two floating fields of differing precision,
+`struct { float a; double b; }`, in fa0 + fa1. The kuna `float-integer-struct`
+filter selects a structure of exactly one direct floating field and one direct
+integer field (`int`, `uint` or `bool` metatype), in either order, with no
+bitfields (`kuna_aggregateabi.rs (float_integer_fields)`). Its
+`join_per_primitive directfields="true"` passes each field in its own class, in
+field order: `struct { long a; double b; }` in a0 + fa0, and
+`struct { float a; int b; }` in fa0 + a0 although it fits one GPR. A
+field wider than its class's registers (an ilp32d `long long`, a `long double`),
+or no free GPR or FPR, fails both rules and the structure takes the integer
+convention, as the psABI requires: with fa0..fa7 taken, a `{ long, double }`
+argument uses a0 + a1. On ilp32d the rules precede the by-reference rule for
+structures over eight bytes, so `struct { int a; double b; }` is passed and
+returned in a0 + fa0, its padding bytes 4..7 a constant piece. The generic join
+had placed every such structure in GPRs on lp64d (a0, or a1:a0) and behind a
+pointer on ilp32d, so a callee read the floating field from an unassigned FPR
+and a caller stored a stray a1 into it. Pointer and union fields keep the integer convention, as in
+the psABI. Nested structures, arrays and bitfields also keep it, although the
+psABI flattens nested structures and arrays and counts a bitfield as an integer
+field. Variadic arguments match the earlier `varargs` join and keep the integer
+convention. `tests/stages/kuna-riscv64-int-float-struct.xml` and
+`tests/stages/kuna-riscv32-int-float-struct.xml` pin both models.
+The RISC-V language definitions name only these hard-float models, so a
+soft-float (lp64, ilp32) or single-float (lp64f, ilp32f) image is laid out
+under them too. When an ELF header states such a float ABI, the loader drops
+both direct-field rules from the image's models
+(`kuna_riscvfloatabi.rs (apply)`), and these structures keep the integer
+convention they had before the rules: a soft-float image passes them in
+integer registers, and a single-float one passes a `double` field there. A
+single-float `{ int, float }`, which that ABI passes in fa0 + a0, is not
+modeled. An image with no ELF header keeps the rules.
+`tests/stages/kuna-riscv-narrow-float-struct.xml` covers lp64, lp64f and lp64d
+images.
+
 Both models declare the entire v0/v1 return registers call-clobbered. A caller
 may use v0 for an indirect-call target before the call and then read its new
 64-bit result; that pre-call pointer is not a preserved return value. Declaring
 the physical clobbers lets heritage create fresh output trials before a typed
 indirect prototype is recovered. The N32 stack fixture covers both inferred
 and declared calls at the 32-bit pointer / 64-bit result boundary.
+
+The generic hard-float MIPS models number arguments by position, as GCC does.
+- **N32 (`mips64_32_n32.cspec`).** Each of the first eight positions is a
+  `<group>` of `f(12+n)` and the n-th GPR, as in the N64 spec. A double at
+  position one is therefore in `f13`, and the integer after it is in `a2`.
+- **R6 O32 (`mips32_fp64.cspec`).** The first eligible float or double takes
+  `f12` and consumes its GPR words. A second takes `f14` after a leading FP
+  argument. Any later float is passed in the integer sequence, including the
+  last register (`boundary(1,2,3,4.5f,5)` puts `4.5f` in `a3`). Its 64-bit
+  values are aligned to an even register pair.
+- **Hard-float O64 (`mips64_32_o64.cspec`).** Up to two leading fixed FP
+  arguments take `f12` and `f13`, each reserving one eight-byte GPR position.
+  A double after an integer, and every variadic value, takes the GPR sequence.
+
+`tests/stages/kuna-mips-float-arguments.xml` checks GCC 7.3 callers and callees
+under declared prototypes against these registers. N64 and the Octeon N32 models
+already paired the banks; they serve as controls. A variadic call's named double
+on R6 O32 still loses its value: GCC passes it in `a0`/`a1`, and the rules do
+not yet reach it.
 
 ### Recovery: trials → parameters
 
@@ -1495,7 +1636,9 @@ that machinery.
   GOT call) reaches the import's parked `win32sigs` or libc pieces here.
   Before, it reached them only on a restart some other change forced, so one
   import was declared in one function and guessed in the next, and on x86-64
-  never (`LoadLibraryW()` lost its argument). Two limits keep that declaration
+  never (`LoadLibraryW()` lost its argument). A call through a register the
+  slot was loaded into takes the same declaration at de-indirection (*De-indirection
+  and the proto-change restart*). Two limits keep that declaration
   to what the caller's code shows
   (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_slotargs.rs`). Only the
   parameters are locked: the pieces are seeded input-only, so the result stays
@@ -1506,7 +1649,15 @@ that machinery.
   a recovered register result of its width, as the call output's local type
   (`declared_result_type`, the vote `TypeOpCall::getOutputLocal` otherwise
   casts only for a locked output), so `hModule = LoadLibraryW(a0)` needs no
-  cast. And every declared stack parameter has to be a slot
+  cast. In Ghidra mode the host maps an import's slot as an external reference
+  and resolves the import's own function at the slot (getExternalRef), so in
+  a snapshot the host built (`GlobalQuery::from_host`) a slot with both is the
+  import's, as the loader's import symbol at the slot is, rather than an
+  untyped pointer
+  (`decompiler/crates/kuna-decomp/src/substrate/context.rs (indirect_slot_type)`):
+  before, every `call [slot]` there kept an unknown pop until de-indirection,
+  and a function calling an import never counted its pops as settled. And
+  every declared stack parameter has to be a slot
   the caller wrote for this call (`backed`): a walk back from the call over the
   raw p-code, through blocks entered from a single predecessor, tracks the
   stack pointer; a push or a store through the stack pointer writes a slot, a
@@ -1595,7 +1746,10 @@ that machinery.
   `_chkstk`), or the routine captures every register (`__report_gsfailure`,
   `_invoke_watson`), and an ECX parameter would steal a value the call does not
   take. The import table is never walked, and the answer is cached per callee
-  on the architecture. Arguments in a callee-saved register (a static function
+  on the architecture. In Ghidra mode the cache is dropped at each flush, so a
+  patched callee is read again, and the callee's instructions come from the
+  callee walks' decoded instructions, used only while the host's bytes under
+  them are unchanged (*Pop evidence from the callee's code*, below). Arguments in a callee-saved register (a static function
   MSVC `/O2` passes a count in EDI, a buffer in ESI or EBX) are recovered only
   under the `custom` value (below): reading EBX, ESI or EDI on entry is as often
   a frame or funclet convention as an argument and no spec model states one, so
@@ -1611,28 +1765,56 @@ that machinery.
   with every direct call the decompile printed. These see a value the
   straight-line decode above cannot (one read past the first branch, or pushed to
   a sub-call and compared after it), while a value only saved in the prologue and
-  restored, or only stored, does not count. Before the pass, while the call graph
-  is alive, each eligible callee's direct call sites and the functions they sit in
-  are listed (`kuna-cli decompile_all/custom_reg_callers.rs (analyze)`). A callee
+  restored, or only stored, does not count. A read the finished decompile no
+  longer makes is dropped as well (`kuna_calleereginputs.rs (used_inputs)`): the
+  entry value must still reach a reader other than a `RETURN` in the final body,
+  through copies, merges and a call's indirect effect, so the merge a partial
+  write (`mov bh,1`) makes with the rest of the entry EBX does not count. Before
+  the pass, while the call graph is alive, each eligible callee's direct call
+  sites and the functions they sit in are listed
+  (`kuna-cli decompile_all/custom_reg_callers.rs (analyze)`). A callee
   is not eligible when its complete caller set is not a list of direct calls: its
   address is a 4-byte word anywhere in a data section or an aligned word of a code
   section, or a Data reference in code; it is exported or the entry point; another
   function branches to it; a call to it comes from no known function; or it is an
-  interior chunk inside another function's extent. After the pass
+  interior chunk inside another function's extent. A `--raw-image` dump has no
+  sections, so there a word at any offset of the loaded bytes counts, an
+  `--entry` address is the entry point, and the vendor strings alone mark a
+  Borland image (`custom_reg_callers.rs (headerless_address_taken)`). After the pass
   (`custom_reg_callers.rs (decide)`) only the callees whose own reads include a
   custom register are examined. A callee is left alone when it also reads ECX or
-  EDX on entry, by its own post-heritage reads or the opening-line decode (it keeps
-  the ordinary `__thiscall`/`__fastcall` resolution, whose register parameter a
-  synthesized model would drop), when it is a stack-moving CRT helper
+  EDX on entry, by its own post-heritage reads, the opening-line decode or its
+  finished decompile, which also counts a register handed on only as a call's
+  stack argument in front of another (`kuna_calleereginputs.rs (used_inputs)`;
+  a `push edx` for an import, which the opening-line decode takes for a save).
+  Such a callee keeps the ordinary `__thiscall`/`__fastcall` resolution, whose
+  register parameter a synthesized model would drop, and with it the stack
+  arguments behind the register's slot. A call's last stack argument does not
+  count: the slot a prologue `push ecx` reserves lands there when copy
+  propagation folds it into the call, and the model costs the call only that
+  slot. A callee is also left alone when it is a stack-moving CRT helper
   (`_chkstk`/`__SEH_prolog`), or when some decompile printed a call to it from a
   site the call graph does not attribute to that caller (a `__finally` funclet
   two functions' flows reach, a call trampoline). Its callers are then decoded by
   recursive descent inside their extents (`custom_reg_callers.rs (scan_caller)`),
-  and every call site must write every custom register the callee reads earlier
-  in the call's own basic block, which starts at the entry, at a branch target,
-  after a branch or call, or wherever the decoded instructions are not
-  contiguous: a write that dominates the call, never a value an earlier call left
-  behind, and never a write a branch can bypass. A register one site does not set
+  and at every call site, every path from the caller's entry must write every
+  custom register the callee reads before the call, with no call between that
+  write and this one that may change it. This is a forward must-analysis over the
+  decoded instructions: at a join or a loop head it keeps the registers every
+  incoming path has written, so a loop counter counts when both the write before
+  the loop and the one at its back edge do. A call may change a register when its
+  model (the `__thiscall`/`__fastcall` the opening-line decode gives, else the
+  default) does not list it as unaffected, when it is a stack-moving CRT helper
+  (`__SEH_epilog4` pops the caller's saved registers back), and when the callee
+  itself reads that register on entry, since the decision can make the register
+  its input, which takes it out of the callee's `<unaffected>` set
+  (`custom_reg_callers.rs (Kills)`). The caller's own entry value never counts,
+  nor does a write a branch can bypass. "Every path" means every path the decode
+  reaches: it follows direct branches only, not a jump table's targets or an
+  exception handler's entry, so a case or handler that joins the call without
+  writing the register goes unseen. A callee is trusted to keep what its model
+  says it keeps, so one that overwrites ESI without saving it, against the ABI,
+  does not count as a change. A register one site does not set
   disproves the callee for every site (no partial models). A synthesized model
   carrying the decided registers as leading parameters, in the order EBX, ESI,
   EDI before the stack arguments, is built once per register set
@@ -1642,14 +1824,78 @@ that machinery.
   parameters match what its callers pass, as the callee's own evaluation model
   (`callmechanisms.rs (evaluation_model)` via `own_register_model`). Each decided
   callee is decompiled again together with all its callers, a whole group at a
-  time, shortest first, within the line budget the other caller-side rounds use
-  (`callee_first.rs (custom_reg_round)`); a callee whose group does not fit is
-  dropped from the decision before any redo, so a callee and its callers never
-  disagree about the argument. A single-function decompile, a narrowed run (which
-  says so on stderr), a streamed export and `decompile-graph` (which warn) decide
-  nothing, and naming `custom` alongside `--jobs N` is refused, since the decision
-  does not cross a worker process. EAX and EDX as custom inputs (the
-  Borland/Delphi EAX,EDX,ECX register convention) are not covered by `custom`.
+  time, within the line budget the other caller-side rounds use: first the groups
+  whose every call site writes the registers in the call's own basic block, then
+  the rest, shortest first in each (`callee_first.rs (custom_reg_round)`); a
+  callee whose group does not fit is dropped from the decision before any redo,
+  so a callee and its callers never disagree about the argument. A streamed
+  export and `decompile-graph` (which warn) decide nothing, and naming `custom`
+  alongside `--jobs N` is refused, since the decision does not cross a worker
+  process.
+
+  (kuna `calleereginputs custom`, selection) A run that selects its functions
+  (`kuna decompile`, `--addr` or `--functions` on `decompile-all` or
+  `decompile-project`) decides them and their direct callees from the image's
+  call graph (`decompile_all.rs (decide_selected)`). After the selection's
+  first decompile, each direct callee the plan lists (at most 64) is
+  decompiled once so its reads are known; the selection's functions are
+  decided as callees against every site the call graph lists, and so are those
+  callees (`custom_reg_callers.rs (decide_selection)`). A call to a function
+  the run did not decompile may change every custom register (`Kills::of` with
+  the run's known set), so its caller half is stricter than the whole-binary
+  run's, and its callees' reads can differ, as they are decompiled outside the
+  callee-first order. There is no redo budget, so a selection also decides a
+  group the whole-binary run's budget drops: a function's prototype and calls
+  under a selection can differ from the whole-binary run's in either direction.
+  When more than 64 direct callees qualify, the 64 lowest by address are taken,
+  so the same selection decides the same way on every run. Under `usercall` the
+  selection and those callees are decompiled again under the first decision and
+  decided once more (`SELECTION_ROUNDS`), and the selection is then decompiled
+  again under the decision. On an image the value can act on (an x86-32 Windows
+  language, else a 32-bit x86 PE or COFF image:
+  `decompile_all.rs (custom_may_apply)`), `kuna decompile` runs in process when
+  either value is named, and an address selection keeps the preset's function
+  discovery so the call graph lists every caller; elsewhere naming the value
+  changes nothing. A narrowed callee-first run (`--option
+  protoorder` named) limits the plan the same way. A whole-binary run outside
+  the callee-first order says on stderr that it decides nothing.
+
+  (kuna `calleereginputs usercall`) The `usercall` value adds the scratch
+  registers EAX, ECX and EDX to the same two-sided rule: the further inputs an
+  MSVC whole-program custom convention passes (clang gives an internal function
+  ECX and EDX). A scratch register's entry value is often junk the code never
+  meant to read, so the callee half follows it more strictly
+  (`kuna_calleereginputs.rs (reaches_use)`): a call reads the input only as its
+  target or a register parameter, and a callee that hands one only to a call's
+  stack arguments is left to `custom` (`SCRATCH_STACK_ARGUMENT`), since copy
+  propagation folds the slot a prologue `push ecx` reserves into a later
+  call's stack arguments just as it folds a register pushed for the call; a
+  value merged into a stack local (`mov byte [ebp-1],al` over that slot) is
+  followed through the local, which is not followed past a call that may
+  write it through its address; the bytes a partial write leaves above it
+  (`mov al,[esi]` then `push eax`) are not a use; and once an op has dropped
+  the low byte, the rest only counts where it reaches memory, a call or a
+  branch, not the undefined bytes of a narrow return (EAX over a `bool` in
+  AL). On the caller side a call's result is a write of EAX (not after a
+  stack-moving helper), and every call clears ECX and EDX
+  (`custom_reg_callers.rs (Kills)`). A callee the opening-line decode already
+  gives `__thiscall` or `__fastcall` keeps that model; an SEH helper (its body
+  reads or writes `fs:[0]`) or a stack probe (it compares EAX with the page size,
+  as `___chkstk_ms` and `_alloca` do) takes only what `custom` gives it
+  (`custom_reg_callers.rs (frame_helper)`); and a Borland or Delphi image (a
+  `CODE` or `.itext` section, the `DVCLAL` string or the vendor's name, and no
+  MSVC Rich header), whose `register` convention passes EAX, EDX and ECX to every
+  function, takes `custom` alone (`custom_reg_callers.rs (borland_image)`). A
+  callee every site of which writes every register it reads takes them all;
+  otherwise it falls back to the callee-saved registers `custom` would give it
+  (none when its finished body uses ECX or EDX, or hands either on in front of
+  another stack argument, as above), and the callees
+  `custom` alone decides are budgeted first, in its order. The registers lead
+  the parameter list in the order EAX, EDX, ECX (ECX before EDX without EAX, as
+  `__fastcall` has them), then EBX, ESI, EDI. A second round
+  (`callee_first.rs (custom_reg_round)`) decides a callee that only hands its
+  EAX, ECX or EDX on to a callee the first round decided, once its redo shows
+  the call taking the register.
 
   A register the callee reads is an argument whatever the caller's own data
   flow says, and the trial scoring that would let it veto the stack slots
@@ -1760,10 +2006,41 @@ that machinery.
   (Database::set_function_extra_pop)`). `ActionDefaultParams` copies it into
   every call spec that targets the function, as upstream copies the callee's
   own prototype, and the function's own prototype takes it when it is
-  decompiled (`tests/stages/kuna-extrapop-function.xml`). The prototype
-  `ArchContext::query_function` returns carries it too, so a call through a
-  register or an import slot that resolves to the function pops the same
-  bytes.
+  decompiled (`tests/stages/kuna-extrapop-function.xml`). The prototypes
+  `ArchContext::query_function` and `ArchContext::query_callee_proto` return
+  carry it too, so a call through a register or an import slot that resolves
+  to the function pops the same bytes, and so does a call to a declared
+  function, whose locked prototype flow copies into the call spec before
+  `ActionDefaultParams` runs. In ghidra mode the host's `<prototype extrapop>`
+  for a function is parked the same way (see
+  [the overview](00-overview.md) on the Ghidra front-end), marked as the
+  host's (`FuncProto::set_host_extra_pop`), and kept only as a fallback
+  (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_hostpop.rs`). Ghidra's
+  purge analysis reads the first `ret` it reaches, which in a Delphi
+  try/finally is a pushed continuation's `ret`, not the exit; an applied
+  library signature pads a by-value argument (`SetFilePointerEx` pops 20 and
+  is sent 24); and a callee whose purge was never measured is sent its
+  model's fixed pop (`__cdecl`'s 4). `ActionExtraPopSetup` settles each host
+  pop first (`kuna_hostpop.rs (settle_all)`): the pop `kuna_calleepurge`
+  proves, or reads off every return the walk reaches, replaces it. It is
+  exact where every pop in the caller is then settled, as with a proven pop
+  standalone; next to a call the solver guesses it is that call's first
+  guess (`FuncProto::set_host_guess`), so the guesses stay coherent with each
+  other. Ghidra hands a tail jump it overrode to CALL_RETURN as `CALL t;
+  RETURN 0`, which the walk follows into `t` as it follows the jump
+  standalone, and a far return (`retf`, which writes `CS`) ends the walk's
+  path unread: junk `retf` in an anti-disassembly function is no `ret 4`. A
+  callee the walk finds moving the caller's stack, or reaching a `ret` after
+  pushing an address in its own code it never reached
+  (`kuna_calleepurge.rs (Summary::continues)`, Ghidra mode only; such a
+  callee states no return-immediate pop either), keeps the pop its prototype
+  had without the host's, or else the one its locked parameter list implies
+  (`FuncProto::drop_host_pop`). Otherwise the call takes the stack-pointer
+  INDIRECT, and `StackSolver` tries the host's pop as the call's first guess
+  (chapter [06](06-variables-and-merge.md)), so an exact equation of the
+  caller's own stack overrules it; such a pop does not count as settled or
+  exact for the passes that need every pop known (`every_pop_settled`,
+  `every_pop_proven`, `kuna_calleeprotostack.rs (pop_exact)`).
   On x86-32 under a compiler spec whose default model leaves extrapop unknown
   (`x86win.cspec`'s `__stdcall`, and with it `__thiscall`/`__fastcall` callees
   the image does not declare), a direct call whose prototype states no extrapop
@@ -1781,11 +2058,66 @@ that machinery.
   RETURN`, extrapop 0x18), and it has to be a multiple of 4 and at most 0x404.
   A direct call inside the callee moves the stack pointer by that callee's own
   proven extrapop, read the same way three levels down; a call to a function
-  the image names as not returning ends the path. Any other call (an indirect
-  or import call, a callee the walk cannot settle) leaves the stack pointer
-  bounded but unplaced, so the callee's returns are then proven only by
+  the image names as not returning ends the path. A call through an import's
+  address-table slot (`call [slot]`, which i386 SLEIGH lifts as a copy out of
+  the slot rather than a load) moves it by what the import's declaration pops
+  (`kuna_calleepurge.rs (declared_import_pop)`): the pop of the convention it
+  names when that convention fixes one (`__cdecl`, which C runtime imports and
+  MSVC-mangled `__cdecl` names carry), or the size of its declared parameter
+  list under a convention that leaves the pop to the callee (`__stdcall`,
+  `__thiscall`, `__fastcall`). A variadic `__cdecl` import pops what
+  `__cdecl` fixes. A declaration states nothing when it names no convention,
+  when a callee-pops convention meets an open `...` tail, or when it has a
+  floating-point parameter that the spec places in a register: MSVC's
+  `__fastcall` passes floats on the stack, but `x86win.cspec` gives them ECX
+  and EDX. A direct call to an import thunk, a function whose first
+  instruction jumps through such a slot (`jmp [slot]`, which MSVC emits for an
+  import called without `__declspec(dllimport)`), pops what the import's
+  declaration pops (`kuna_calleepurge.rs (thunk_extra_pop)`). That is the
+  call's own pop only: a walk through a caller of the thunk still states
+  nothing past it, as before. Without it, a call to `SetLastError` through a
+  thunk left every pop in its caller unsettled, and in Ghidra mode a helper's
+  proven `ret 8` under a host prototype listing the one parameter it reads
+  went back to that prototype's pop: the caller read its float parameters one
+  slot low (GH-2119, `thunkpop_pe_i386.exe`). Without this, a destructor that frees through `operator
+  delete` stays unsettled, so every method that calls it keeps the solver's
+  guesses for all of its calls (see `every_pop_settled` below). In an MSVC
+  `__thiscall` method under an SEH frame whose helpers end in `ret 8`, those
+  guesses drop the stack parameters, read them from the SEH state slot, and
+  restore `fs:[0]` from the wrong slot (GH-2121,
+  `tests/stages/kuna-sehthiscall.xml`). A declaration does not prove that
+  the import returns. An MSVC STL thrower that no no-return list names, such
+  as `std::_Throw_C_error`, leaves its argument on the stack, so a walk that
+  continues past it reaches the return 4 bytes low. The walk marks each path
+  that took a pop from a declaration. If such a path reaches a return with
+  the stack pointer off its entry value, or climbs above that value, the
+  declaration is refuted, and the walk is redone with every declared pop left
+  unknown, as before declarations were read. The callee is not marked a stack
+  mover, whose register writes would unsettle every framed caller. Any other
+  call (an indirect call, an
+  import whose declaration states no pop, a callee the walk cannot settle)
+  leaves the stack pointer bounded but unplaced, so the callee's returns are then proven only by
   restoring it from a frame pointer the callee set itself (`mov esp,ebp`,
-  `leave`). The CRT helpers that move their caller's stack
+  `leave`). Where none restores it, the `RET`'s own constant still states
+  the extrapop under `option retpop on` (default off): the *return
+  immediate* evidence of `kuna_calleepurge.rs (PopEvidence)`, recorded on the
+  call spec at flow apart from a *proven* pop and weaker than it. A callee
+  returns to its caller only once the stack pointer is back at the return
+  address, so `push [esp+4]; call [p]; add esp,4; ret 4` pops 8 whatever `p`
+  does. That reading needs every reached return to add the same constant,
+  every path followed, and no path that ran into a software interrupt (`int3`
+  padding after a call that does not return) or fell through into another
+  known function, where the return it reads could be the next function's.
+  Without it, the solver's guess for such a `__stdcall` callee ("pops only
+  the return address") leaves every later stack offset in the caller four
+  bytes per argument low, so a parameter read after the call reads the slot
+  below it. The option is off by default because the right offsets drop
+  arguments that the guessed ones keep: in a GCC SjLj function the stack
+  pointer the unwind context stores (`mov [ebp-0x24],esp`) puts every
+  outgoing argument slot at the frame bottom inside the local-alias range,
+  and in an MSVC function that passes a double (`sub esp,8; fstp [esp]`) the
+  double's 8-byte slots take in other calls' 4-byte arguments at the same
+  offsets. The guess's drift keeps those slots apart. The CRT helpers that move their caller's stack
   (`_chkstk`/`_alloca_probe`, `__SEH_prolog4`/`__SEH_epilog4`,
   `__EH_prolog3`/`__EH_epilog3`) return with the stack pointer moved by their
   own arithmetic (`sub esp,eax`, `xchg esp,eax`) or loaded from the caller's
@@ -1796,7 +2128,12 @@ that machinery.
   itself is not recorded as stack-moving. Every reachable return
   has to agree. An indirect jump, an undecodable instruction, a call target
   that is an import's address-table slot, or a walk past its
-  2048-instruction budget states nothing. `int3` falls through and `ud2` ends
+  2048-instruction budget states nothing. In Ghidra mode the local database
+  holds no import slots, so the slot test asks the host's symbols
+  (`kuna_calleepurge.rs (is_import)`); without that, a `call [slot]` walked the
+  slot's bytes as code and took a pop of 160 from whatever `ret` they decoded
+  to. The pop a slot's import declares is then read off the function the host
+  resolves at the slot (`kuna_calleepurge.rs (declared_import_pop)`). `int3` falls through and `ud2` ends
   its path. Walks are cached on the architecture: one whose nested calls fit
   within the depth it was asked for is the answer at every greater depth, and
   one the depth limit cut short is kept per depth, so the answer never depends
@@ -1811,8 +2148,28 @@ that machinery.
   `clear architecture`. Decoded instructions are shared between walks in a
   bounded cache, which a flush keeps.
 
-  A proven extrapop is applied only in a function where every call then has
-  one, stated by its prototype or proven by its callee
+  In Ghidra mode each instruction a walk decodes is a getPcode round trip and
+  each callee's no-return fact a getMappedSymbols one, and the flush after every
+  function would make each decompile walk its callees again. A flush therefore
+  keeps each walk's trace (`kuna_calleepurge.rs (traced_walk)`): the bytes of
+  the code it decoded and of the ones it read without decoding (the `/GS`
+  cookie check's and its report's opening, below), and the reads it made of
+  what it does not decode itself
+  (a callee's no-return fact, a nested walk, what a call through an import slot
+  does, whether a known function starts where a path falls through), each with
+  its answer, in order. After a flush a trace is taken again only if those
+  bytes are the host's now and each read, made again in its order, answers the
+  same; otherwise the callee is walked afresh. The reads made again are the
+  ones a fresh walk makes first, so they leave the symbol table as it would.
+  A decoded instruction kept across a flush is likewise used only while the
+  host's bytes under it are unchanged, read a 4 KiB page at a time once per
+  flush. The p-code of unchanged bytes is taken to be the same, so a flow
+  override or a context value set in Ghidra on unchanged code is not seen by a
+  kept walk.
+
+  A proven extrapop, or under `retpop` one the returns' constants state, is
+  applied only in a function where every call then has one, stated by its
+  prototype or proven or stated by its callee's returns
   (`kuna_calleepurge.rs (every_pop_settled)`), so the solver is left nothing
   to guess. The solver's guesses for the calls it cannot read are coherent with
   each other rather than with the truth: an import's guess counts the pushes in
@@ -1825,7 +2182,17 @@ that machinery.
   solver's "pops only the return address" for every `__stdcall` and
   `__thiscall` callee, which shifts each later stack offset by the arguments
   the callee popped, so later calls lose stack arguments and locals whose
-  address is taken alias outgoing-argument slots.
+  address is taken alias outgoing-argument slots. Under `retpop`, a pop only
+  the returns' constants state does not settle a function in which some direct call's
+  callee pops above its return address and the caller then removes more
+  right after the call (`kuna_calleepurge.rs (shares_cleanup)`, from the
+  cleanup `FuncCallSpecs` records at flow time). Delphi passes a nested
+  routine its parent's frame that way (`push ebp; push x; call f; pop ecx` to
+  a `ret 4`), and GCC before 4.7 a hidden return pointer (`ret 4`, then `add
+  esp,4`). With every pop exact the solve gives such a call only the slots
+  its callee pops, and the slot the caller removes is dropped from its
+  arguments, so such a function keeps the solver's answer unless its pops are
+  all stated or proven.
 
   (kuna) A pop a call through a pointer takes from its declaration (an import
   slot's library declaration, §4.1, `kuna_slotargs`), under a model that leaves
@@ -1844,8 +2211,12 @@ that machinery.
   `INT_ADD` after the solve (`write_unplaced`): a frame sized at run time, or a
   stack pointer an exception handler loads from its frame. A direct call's
   declared pop (a DWARF or demangled declaration of the image's own function)
-  keeps the `INT_ADD`, and so does every pop in a function with nothing to
-  guess.
+  keeps the `INT_ADD`, and so does every pop in a function whose pops are
+  all stated or proven (`kuna_calleepurge.rs (every_pop_proven)`). A function
+  that `retpop` settles only because some callee's returns' constants state
+  its pop still defers: its pops are written exactly, but the declared import's stays
+  the solver's equation, since the early `INT_ADD` breaks the local-alias
+  boundary there just as it does next to a guess.
 
   The two forms are solved alike only where nothing in the solve reads the
   form (`kuna_declaredpop.rs (allowed)`), so a function keeps every `INT_ADD`
@@ -2086,8 +2457,28 @@ classified:
   helper such as `__SEH_prolog4` set, a stack pointer moved by a call the walk
   cannot read, an argument address indexed at run time), or an address at or
   above the return address that is stored, returned or live in a register at a
-  call (`va_start`, a by-value `this` in `ecx`) states nothing. The bound a call
-  site uses widens the extent to what the callee's returns pop (`ret 8` takes
+  call (`va_start`, a by-value `this` in `ecx`) states nothing. The x86 `/GS`
+  cookie check is read by its shape instead
+  (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleepurge.rs
+  (cookie_check_report)`): `cmp ecx,[cookie]`, a `jne` over a plain `ret` and a
+  `jmp` to `__report_gsfailure`, each with the `bnd` or `rep` prefix MSVC's CRTs
+  may emit, found at the call's target or past up to two `jmp rel32` stubs an
+  incremental (`/INCREMENTAL`) link puts in front of it, as debug builds do.
+  The jump counts only when its target, past such stubs too, is a CRT's report
+  (`is_gs_report`): a function of that name, or one opening as a CRT's does
+  (VS2005 and later reserve an exception record and a CONTEXT, `push ebp;
+  mov ebp,esp; sub esp,0x324` or `0x328`; VS2002 and VS2003 call
+  `__security_error_handler(1, 0)` under an SEH frame; a fast-fail CRT opens
+  with `__fastfail(2)`). The same bytes jumping anywhere else are walked like
+  any code, so a look-alike whose jump reads a stack argument keeps it. That report is declared no-return and
+  takes nothing on the stack, so the walk ends the path at the jump and the
+  check states an empty extent.
+  Walked, the report's unread Win32 calls and its record of the caller's flags
+  and stack pointer left the check unstated, and the upstream test then took
+  the caller's lowest local as a second argument wherever every path to the
+  check had stored it: `sub_408947(cookie, h)` for the thread handle a
+  `std::thread` launcher keeps there, once its `std::_Throw_Cpp_error` calls were
+  known not to return. The bound a call site uses widens the extent to what the callee's returns pop (`ret 8` takes
   two slots whether or not both are read) and to what the caller removes in the
   run of instructions right after the call (`pop ecx`, `add esp,8`: a `__cdecl`
   cleanup covers the arguments pushed for that call). The run ends at the
@@ -2235,6 +2626,57 @@ classified:
   leaves `rsi` alone as well, and the value left there for an earlier call is
   not an argument of the next one. Only direct calls on both sides qualify, and
   the RETURN reader of return recovery is unchanged.
+
+  (kuna) That gate declined most of the shape gcc actually emits, and the later
+  call lost the argument and every one after it (bash `sh_xfree();` after
+  `set_posix_options(p)`, iproute2 `strxf_xfrmproto()` after
+  `xfrm_xfrmproto_is_ro(id->proto)`), while the earlier call printed the
+  register as one more argument of its own. A second reading of the same two
+  bodies now also lets the value through
+  (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_argkeep.rs (leaves_alone)`,
+  `kuna_argkeep.rs (reader_reads)`). The earlier callee never writes the
+  register: a leaf whose one-body walk completed and did work no stub does (at
+  least two instructions, and a store or a write of a register other than the
+  stack pointer and the program counter, so a leaf that only computes counts),
+  or, for a callee that calls others, its call tree, read as the return-storage
+  proof of chapter 03 reads one, every body of it complete, none writing a byte
+  of the register and each doing such work. The later callee reads the register:
+  its entry walk reads the low byte before writing it, by an op that consumes the
+  value and not by a store (a variadic callee's register save stores every
+  argument register for its `va_list`, and a push the walk could not follow is
+  counted as a read only by the absence claims), or, reading nothing of it
+  itself, it hands it unwritten to a direct call whose target takes it on the
+  terms `passthrough` reads a forwarder by. That read may come from a walk the
+  probe abandoned (bash `sh_xfree` tests `rdi` and then tail-jumps into the
+  allocator, past the budget): the walk follows each path from the entry with
+  the bytes that path has written, and a read of a byte not written on its own
+  path is a read of the caller's value on a path the callee really takes. The
+  "prefix" is exactly the set of instructions the walk decoded before it gave
+  up, and the reads it recorded are kept (`kuna_calleedeadarg.rs
+  (CalleeEntryDead::prefix_reads_low_byte)`); a path the walk never reached can
+  only add reads, so it cannot contradict one. A walk that met an undecodable
+  instruction keeps nothing.
+
+  (kuna) Where both bodies speak for a value, the other call that uses it does
+  not count against it in `checkCallDoubleUse`
+  (`decompiler/crates/kuna-decomp/src/substrate/funcdata_varnode.rs
+  (check_call_double_use)`, via `kuna_argkeep.rs (carried)`): `f(x); g(x)`
+  with `x` loaded once is a value both callees read, and upstream gives it only
+  to the call scored first. Only the second reading answers there and below,
+  not the shipped one, whose read counts a store. After a call's trials are
+  scored, the registers at the end of its list that its callee never takes go
+  (`kuna_argkeep.rs (release_carried)`): its own complete walk, or that walk
+  with each direct call it hands the register to answered by the callee's body
+  in turn, reads no byte of it before writing it and leaves for no code it did
+  not read with the register unwritten. They go when the value is carried to a
+  later call that reads it and that call has a value for every argument register
+  before it, so that its list reaches the register (`sub_2dab0(a2,a1,v1,v4,"...")`
+  printed the register the next call took), or when the call's own list is one
+  this reading extended past
+  where it ended before: a list that was cut at a register lost across an
+  earlier call ends there no more, and the register after its last argument may
+  hold what gcc keeps across the call for itself (`mov %eax,%ecx; call take3;
+  add %ecx,%eax`). Registers go from the end only, so no argument moves.
 
   (kuna) The MIPS `a3` / PowerPC `cr0` error flag that `syscallregs` defines
   after a system call with `syscall_error()` (chapter 02) is the kernel's write,
@@ -2485,6 +2927,48 @@ classified:
   `option sourcelang` force applied) is left alone, because Go passes arguments
   in registers the cspec calls scratch. `off` restores the first-pass verdict.
 
+- (kuna) **A stated parameter the caller hands on whole is passed whole**
+  (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_wholeinputarg.rs (widen)`,
+  always on). When an 8-byte incoming register also has a 4-byte reader, such as
+  the `w0` of a stated `unsigned int` return on AArch64, heritage splits it, and
+  a call's trial there covers only the low piece, read as heritage's own
+  `SUBPIECE(x0(i),0)`. An input at the call slot fails the realistic-ancestor
+  test, but that read is an op and passes it, and a piece the test refuses is
+  still filled in by `fillinMap` when a later argument is active. Either way the
+  callee was handed the caller's pointer cut to the return width: a PLT veneer
+  stated as `unsigned sample(struct Item *p)` printed `(*dat_20000)((int)p)`, as
+  did the stubs kuna's built-in libc prototypes state (`open`, `__snprintf_chk`)
+  and `int f(char *p, void *fp)` tail-calling `fp`, on AArch64, PowerPC64 and
+  RISC-V64. Once `fillinMap` has mapped a non-variadic call's trials, and before
+  its inputs are built, a used trial whose value is that low piece of an unwritten
+  input is widened to the input when the caller's locked prototype states a
+  pointer or integer parameter in exactly that register, the register is exactly
+  the general-purpose entry the trial was mapped to, the piece is that entry's
+  least significant part, no other trial overlaps it, and the callee's own
+  recovered prototype (`protoorder`) states no narrower parameter there. The call
+  then passes `p`. A stated struct passed in the register keeps its field
+  (`fp(s.a)`), and a call to `int g(int)`, recovered before its caller, keeps
+  `g((int)n)`. A zero or sign extension the code performs before the call
+  (`mov w0,w0`, `sxtw x0,w0`) writes the register, so its value is no piece of
+  the input and is passed as it was. Which trials are arguments is unchanged:
+  with an 8-byte return nothing is split and the forwarded pointer stays no
+  argument, as above. A variadic call keeps the width its format gave (x86-64
+  `__printf_chk(1,"%*lu ",w,n)` passes the `int` width in `edx` while the
+  function writes all of `rdx` elsewhere), a recovered or 32-bit parameter keeps
+  its piece, and float entries and stack slots are not widened.
+  The rule names no target. In x86-64 C code the return register `rax` is not
+  an argument register, so a narrow return splits nothing a call reads, but a
+  32-bit read of an incoming `rdi` or `rsi` (`cmp edi,5`) splits it the same
+  way and `fillinMap` fills the piece below a later argument (`ext(n,7)` printed
+  `ext((int)n,7)`); Go's register ABI passes its first argument in `rax`. The
+  widened value is what the register holds at the call; the cut width came from
+  an unrelated read in the caller, not from the callee. A callee nothing
+  describes that takes an `int` gets the same untouched register on AArch64 and
+  x86-64, so `ext_i2((int)n,7)` now prints `ext_i2(n,7)`, as AArch64 already
+  printed it when the caller returned a `long`. PowerPC64 and RISC-V64 callers
+  extend an `int` argument themselves, so there the call writes the register
+  and keeps `ext_i2((long)(int)n,7)`.
+
 - **Callee-body evidence** (kuna, `decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleedeadarg.rs`):
   every test above reasons on the *caller's* side of the call, and on that side
   a live argument register at an unprototyped callee is exactly what a real
@@ -2510,9 +2994,18 @@ classified:
   named separately because the "written before every terminator" test is a
   conjunction and holds vacuously over an empty list — for every register at
   once. It arises whenever every path closes back onto an address the walk has
-  already visited: a body that is one endless loop, and, in practice, a PE
-  import whose entry address is its IAT slot, so the walk is decoding pointer
-  bytes as instructions. An
+  already visited: a body that is one endless loop. An import's address slot
+  (a PE IAT entry, an ELF GOT or Mach-O bind slot the loaders paint
+  `externref`) is the callee of a call bound through it, but it holds the
+  loader's pointer, so it is never decoded: its probe proves nothing, like a
+  body that does not decode
+  (`decompiler/crates/kuna-decomp/src/infra/architecture.rs (Architecture::kuna_is_import_slot)`).
+  Decoded, an x64 IAT entry still holding its hint/name RVA reads argument
+  registers (RVA `0x2120` is `and [rcx],ah`), which `passthrough` made a
+  parameter of the import's `jmp [slot]` thunk and an argument at each
+  `call [slot]`: `void terminate(unsigned long long a0)` and `terminate(0)`.
+  The return-write, callee-memory, wide-return and `swiftself` probes skip
+  the slot the same way. An
   instruction whose p-code branches inside itself is scored against the set it
   was entered with and credits none of its writes, so a conditionally-executed
   write cannot hide a later read. ARM's conditional execution branches to the
@@ -2565,6 +3058,57 @@ classified:
   heap by tens of KiB to megabytes per probed callee, which a `--max-fn-memory`
   limit then charged to whichever later function crossed it. `off` restores the
   pre-option rendering.
+- **A value prepared for the return** (kuna, `decompiler/crates/kuna-decomp/src/p4_calls/kuna_preparedreturn.rs`, always on):
+  where the first argument register is also the return register, a compiler
+  places the return value before a branch whose other arm calls. GCC's PPC32
+  stack-protector epilogue does it in every protected function: `add r3,r3,r9`,
+  the canary test, and on the failing arm `bl __stack_chk_fail_local`, a hidden
+  function the image defines. While return recovery is under way `onlyOpUse`
+  steps over the RETURN that also reads the value, so the trial is active and
+  the call printed `__stack_chk_fail_local(v3)`; where the handler followed the
+  function, the call took the return value away from it (`void twice(..)`).
+  The callee-body veto above does not apply: the caller computed the value, and
+  the handler does not overwrite `r3`.
+
+  The trial is scored `no-use` when two things hold. The callee **takes no
+  general-purpose argument register** of the call's convention: its body is in
+  the image, and the entry-liveness summary shows no path reading one before
+  writing it (`never_takes_but_handed`, `returns_untouched`). A callee
+  declared without parameters is taken at its declaration instead of its body
+  where it is known not to return or its body only jumps on (`classify`). Every argument
+  register is asked, not only the trial's, because a callee that ignores its
+  first parameter and reads its second would lose both once the first is scored
+  unused. And the value is **what the function returns on a path the call is
+  not on**: the function wrote it, and through copies, extensions, low pieces
+  and merges it is the data input of a normal RETURN whose block, or the
+  predecessor a merge takes it from, the call's block does not reach (a merge
+  that leads to the call does not count). The value is also followed back
+  through the truncation that hands a word of a wider register to the call (an
+  e500 GPR), through a copy within one register, and through a copy from
+  another register only where that copy runs on the returning path too (GCC's
+  Thumb `mov r0,r2; cmp r3,#0; blt`): `mov w0,w19` on the calling arm places
+  the value for the call, and the argument stays. A merge of such values is
+  one too, for a failing arm several checks share.
+
+  Two limits come from what the walk cannot see. It ends each path at the
+  callee's first call, and a register handed to that call unwritten may be read
+  after it: with `-fipa-ra` GCC keeps a value in an argument register across a
+  call to a local function it knows leaves the register alone (`void late(int
+  x) { tick(); g = x; }` compiles to `bl tick; ...; str r0,[r3]`). Such a path
+  counts only where nothing of the caller's can come back in the register: the
+  target is declared without parameters and is external (no body, or a stub
+  that only jumps on) or known not to return, is a body known not to return,
+  or writes the register on every path; and the target must take none of it in turn, at most four calls
+  deep. And a callee that leaves a register alone hands the caller's value
+  back, so a caller that reads the register after the call is using an identity
+  function: nothing is decided at a call where some register trial may come
+  back that way, for any of its registers, since the caller's scoring of one
+  trial can rest on the trials around it. An undeclared external has no body to
+  read and keeps its argument, as does a callee the decode cannot finish, such
+  as one past the instruction budget. Only trials in the general-purpose
+  argument registers are decided: `d0` is AArch64's floating-point return
+  register and its first floating-point argument register, and a callee that
+  stores it (`str d0,[x1]`) reads no general-purpose one.
 - **Hidden-return register** (kuna, `decompiler/crates/kuna-decomp/src/p4_calls/kuna_hiddenretarg.rs`):
   every AArch64 cspec (Linux, Apple, Windows) lists `x8`, the indirect-result
   register, as the `hiddenret` input entry, and trial scoring treats it like
@@ -2796,7 +3340,9 @@ classified:
   real argument the callee reads and is kept; only a push ABOVE it is the pad.
   The evidence is the format resolver (chapter 1): for a printf-family call with
   a constant format it already recovers the full argument list, and the number
-  of those arguments the ABI puts on the stack is parked by the call's VMA
+  of 8-byte slots the ABI puts those arguments in on the stack (one each, but
+  two for an x86-64 `long double`, which sits at a 16-byte boundary, so an
+  argument pushed after it is not taken for the pad) is parked by the call's VMA
   (`Architecture::format_stack_args`), so the probe, reaching that call in the
   callee's body, reads the count straight off. The walk follows each push as a
   stack slot at its offset from the stack pointer; at the call the slots rising
@@ -2814,6 +3360,11 @@ classified:
   leave. Only this rule's question changes; the dead-argument veto and every
   other reader of the walk see every push as a read. `off` counts every push
   again.
+- **Tested import argument** (kuna, `decompiler/crates/kuna-decomp/src/p4_calls/kuna_importtestedarg.rs (capture)`,
+  `importtestedarg`, x86-64, default off): an import's PLT stub has no body to
+  read, so a call to an undeclared import whose list came out empty takes the
+  leading argument registers the caller loads, tests and passes (§4.4). It can
+  invent arguments, since a compiler also tests a value where it sits.
 - **Callee-read float argument** (kuna, `decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleefloatreads.rs (read_width)`, always on):
   the callee-read argument rule above leaves floating-point registers alone, and
   this rule takes them on narrower evidence. A trial at the low end of a model
@@ -2821,9 +3372,14 @@ classified:
   when the call's callee stated nothing (no `protoorder` statement, an unlocked
   and non-variadic prototype) and the same entry walk shows the callee reading
   the register's low byte before writing it, for a value that reaches something
-  other than a store of the register itself. The trial is then the callee's
-  argument whatever the caller's data flow says, so it skips the realism and
-  only-use scoring: gcc -O2 `main` loads `-7.5f` with `movss` and calls
+  other than a store of the register itself. A `protoorder` statement counts
+  only where the image states its float convention (x86 and AArch64 always, an
+  ELF by its attributes): a raw ARM image states none, so `armfloatargs` cannot
+  pass a stated callee's `s` or `d` registers there and the body answers as for
+  a callee that stated nothing. Crazyflie's `kalmanCorePredict` kept the
+  argument of `sqrtf` on a raw dump only while the run stated no callee. An
+  active trial is the callee's argument whatever the caller's data flow says,
+  so it skips the realism and only-use scoring: gcc -O2 `main` loads `-7.5f` with `movss` and calls
   `set_gi_bits`, which stores `xmm0`, and printed `set_gi_bits()`; a caller that
   forwards its own `d0` (`double a3(double x) { if (x > 1.0) return half(x);
   ... }`) scored that input as no argument and printed `half()`. Where the model
@@ -2885,6 +3441,59 @@ the receive's memory and blocking effects. The proof stays local to this call
 site and survives a flow restart. An existing caller or callee contract that
 conflicts with this proof, or an explicit call-site override, takes precedence.
 Callers without the owned boolean result keep their ordinary recovery.
+
+### Go string arguments
+
+With `gostringargs` on, a verified amd64 Go string input is one locked
+parameter in joined storage (§1). P4 adds nothing for it: heritage splits
+the join into its length and data registers at the function entry and at
+every call to the function, so a caller passes one 16-byte argument built as
+`PIECE(len, data)`, and a function that forwards its own string passes the
+same joined value on. A call whose callee has no grouped prototype keeps its
+two words. An explicit function or call-site prototype keeps precedence and
+the arity it declares.
+
+The words of such an argument still carry their fields' classes when
+`protoorder` weighs a callee's recovered type for one of them
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_protoorder.rs
+(family_refuses)`). A word read by the string's `PIECE` is read as the length
+integer or the data pointer, as a stated parameter would read it, so a
+pointer vote from another callee does not turn a forwarded length into
+`*[32]byte`. A zero length simplifies the `PIECE` to a 16-byte `INT_ZEXT` of
+the data word, which is read as the data pointer.
+
+A register inside a piece of a joined string parameter is a possible input of
+the prototype, as it was when the words were two parameters
+(`decompiler/crates/kuna-decomp/src/p4_calls/fspec.rs (possible_input_param)`,
+through `kuna_gostringpiece.rs (string_piece_holds)`). Without that, `RAX`
+read as a register only the result comes back in: a call whose string
+argument was just moved into `RAX:RBX` read as set up variadic, so a function
+forwarding its own registers into such a call stated them as a variadic tail
+and its callers dropped them, and a grouped function's own data word failed
+`passthrough`'s check that the register it forwards is one of its inputs.
+The data word of a joined argument, in its `PIECE` or the zero extension of
+an empty string, is a pointer the declaration proves for
+`callerptr` (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_callerptr.rs
+(declared_pointer_argument)`), as a declared `*byte` parameter proved it
+before. `string_argument` sees through the cast emission puts between the
+string and the call, which is where that vote is recorded. The same holds for
+a data word split out of a string by `SUBPIECE`, whether the string is the
+function's own joined input or a value a declared string parameter reads
+whole (`kuna_gostringpiece.rs (string_word_field)`): with the option off that
+word reached the declared `*byte` of the callee that now takes the whole
+string, and the pointer a second callee is handed stays proved.
+
+Inside a function whose own string is joined, heritage splits the input into
+its words with a `SUBPIECE` each. Such a word reaching a call is still the
+function's incoming register (`decompiler/crates/kuna-decomp/src/p3_dataflow/kuna_gostringpiece.rs
+(own_string_word)`): the input trial test treats it as an input Varnode, which
+shows no movement into the argument
+(`decompiler/crates/kuna-decomp/src/substrate/funcdata_varnode.rs
+(AncestorRealistic::execute)` and `p4_calls/funcdata_callsite.rs`), and
+`passthrough` forwards it as the function's own value
+(`kuna_passthrough.rs (forwarded_own_input)`). A callee that reads only the
+data word is therefore handed `unsafe.StringData(s)` alone, not the length
+that happens to sit in the next register.
 
 ### Caller-proved big-endian pair returns
 
@@ -3059,7 +3668,9 @@ The shape that reaches it is `RulePullsubIndirect` pulling a SUBPIECE through th
 guard INDIRECT of a frame slot whose upper half is read after the call. A `prev`
 that is not an INDIRECT marker, an INDIRECT whose second input is not an iop
 annotation, and an iop that decodes to a dead op are all left where they were
-going.
+going. Heritage's refinement keeps the run whole too: the PIECE that joins a
+refined read by the CALL goes in front of the run (chapter 03, *The join of a
+refined read stays in front of a guard run*).
 
 The function's own return runs in mainloop
 (`coreaction_protos.rs (ActionReturnRecovery)`): every live RETURN op's trial
@@ -4187,7 +4798,8 @@ In the one-shot tail, after merge has built HighVariables:
 **`ActionInputPrototype`** (`coreaction_protos.rs (ActionInputPrototype)`)
 re-derives the function's own parameter list from its input Varnodes — each
 input that the model admits as a possible parameter becomes a trial, active
-iff it has readers; `fillin_map` orders them (with the (kuna) own-input
+iff it has readers (or, on Windows x64, the body spilled it to its home slot:
+see the (kuna) home-slot section in 4.4); `fillin_map` orders them (with the (kuna) own-input
 gap-tolerance above, which applies only to this call of it); recovered-but-unreferenced
 parameters get fresh input Varnodes unless something already overlaps the
 slot; and the store is rewritten with each parameter typed from its
@@ -4321,6 +4933,14 @@ is silently dropped by the final input rewrite (`funcdata_callsite.rs
 never registered as trials at all: `Heritage::guard_calls` skips spacebase
 ranges while `get_spacebase_offset()` still reads `OFFSET_UNKNOWN`.
 
+The bounded Rust formatting-constructor consumer additionally requires
+`FuncCallSpecs::verified_spacebase_offset()`. This fact is set only after
+successful resolution in the caller's canonical stack space. An error or a
+non-stack reference does not establish it, even if the legacy raw offset was
+recorded. A call-spec clone must resolve its own fact. The existing raw-offset
+consumers and their behavior are unchanged; P9 uses the stronger fact to compare
+the constructor's exact scratch ranges with the live descriptor and payload.
+
 That final rewrite only runs where the call spec recovered its own arguments. A
 call whose callee carries a **declared** prototype is input-locked before
 `ActionFuncLink` ever registers a trial (§4.2), so no later pass rewrites its
@@ -4356,7 +4976,56 @@ re-lifts the site as a direct call from the start
 declaration is parked only as pieces holds an unlocked one; a call whose inputs
 the early slot query above already locked keeps its own declaration as the
 prototype to merge, so de-indirection never trades a declared parameter list
-for a recovered one. Then it tries to merge the discovered callee prototype **in place**:
+for a recovered one. (kuna) A call through a register that a load from an
+import slot filled (`mov rbx,[__imp_VirtualProtect]; call rbx`, MSVC's
+`mov esi,[__imp_X]; call esi`, gcc -O0's `mov eax,[__imp_X]; call eax`, Rust's
+`mov r12,[rip+read@GOT]; call r12`: the shape a compiler gives an import it
+calls more than once) is invisible to the early slot query, which sees only
+the register, so it first resolves here, where the symbol's prototype is the
+unlocked one. The parked declaration then reached the call only when
+something else restarted the function and the re-flow built the call direct:
+one `VirtualProtect` took the declaration and the next, in a function nothing
+restarted, lost its fourth argument. When the resolved target is an external
+import slot whose exact symbol is the import's FunctionSymbol (a data
+declaration at the slot shadows it, as it does for the early query) and that
+holds parked pieces, the merge now takes the prototype the early slot query
+gives `call [slot]`
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_slotdeindirect.rs`): the
+declared parameters, locked, the result left to recovery, seeded as
+`ActionDefaultParams` seeds a declared callee (the two share
+`kuna_slotdeindirect::seed`). Every declared stack parameter must be a slot
+the caller wrote for this call, the `backed` test of the early query; that
+walk reads raw p-code, which heritage has rewritten by now, so
+`ActionDefaultParams` records its answer for each call through a register
+(`kuna_slotargs::Backing`, kept on the call spec, with which of the slots were
+pushed) and a declaration with a stack slot outside it is not merged: a call
+that pushes two of `VirtualProtect`'s four arguments keeps its two.
+
+The declared pop becomes the call's where the caller pushed the arguments,
+since the solver reads an unresolved call's pop off the push run in front of
+it and so credits a `__cdecl` callee with popping them (msvcrt's `free` called
+twice through ESI before one `add esp,8` read the second call's argument from
+the slot above), and where the declaration's model states its pop itself
+(`__cdecl`, every x86-64 and RISC model). In a gcc fixed frame that stated
+`__cdecl` pop still takes part in the solver's reading of the frame's other
+unresolved pops, so an undeclared call in the same function can read its
+arguments differently than before: gcc -O0's `isalnum` calls through EAX read
+theirs only with it, and in a few large gcc -O2 frames an undeclared call
+loses one. A `__stdcall` pop computed
+from the parameter list of a call whose caller writes its arguments into a
+fixed frame with `mov [esp+k]` is not taken: the solver already reads that pop
+off the `sub esp,n` re-reservation after the call (`calleepopframe`, §6), and a
+stated pop there changes its reading of the next undeclared call, which moved
+every later frame offset of a gcc -O2 function by 16 bytes; such a call keeps
+the pop it has. A declaration under another model whose effects and parameter
+and return storage match the call's own model (x86-32's `__cdecl` against the
+default `__stdcall`) is laid out under the call's model with the declared pop,
+so resolving it does not restart the function; one whose storage differs
+(`__thiscall`, `__fastcall`) keeps its model and restarts it, as any
+incompatible locked callee does. An import with no parked declaration is
+unchanged.
+
+`ActionDeindirect` then tries to merge the discovered callee prototype **in place**:
 `FuncCallSpecs::late_restriction` accepts when the site has no model yet, or
 when the models are compatible (same or aliased `ProtoModel`, `is_compatible`),
 varargs only while input recovery is still active, and — for locked callee
@@ -4404,6 +5073,26 @@ why an existing lock wins: a user `override prototype` at the call address, or
 a prototype an earlier pass already forced, is never replaced. A target with no
 declared prototype (an untyped `void *` field, or a code type without one)
 leaves the site on its model-recovered argument list.
+
+On an Android ELF, a typed call through the GetEnv field of JNIInvokeInterface
+still carries the header's generic output parameter, `void **`. When the
+version argument is a constant JNI version supported by Android, the call site
+refines this parameter to `JNIEnv **`. A successful call then leaves an
+environment pointer in the caller's output slot. Loads through that pointer
+can identify fields such as FindClass and RegisterNatives and apply their
+declared parameter types. A call requesting another interface, such as JVMTI,
+keeps the generic parameter. When another indirect call passes the same output
+address without a known JNI version, the shared location retains its generic
+type. The receiver type and field must both agree with the loaded JNI declaration (`kuna_jnigetenv.rs`).
+
+For Android native-to-Java invocations the NDK slot establishes the dispatch
+and argument form. A method reference records the class used for lookup, name,
+complete JVM descriptor and lookup instruction. Only compatible staticness,
+method-return family and constructor semantics support a named invocation.
+An unknown argument in a `jvalue` array or `va_list` does not invalidate a
+separately proven method ID. Method annotations preserve the native indirect
+call and its actual operands. Binder callback prototypes at loader-proven entries
+use the NDK service ABI, including the transaction code and input/output parcels.
 
 A prototype whose storage puts a parameter or the return value in one of its
 model's floating-point entries is forced only where the image states a
@@ -4871,6 +5560,138 @@ reference in the caller, so the solver keeps such a call. A call to
 `void __stdcall fill(pair *p)` takes the callee's `ret 4` from the declaration;
 a call to `void observe(float,float)` keeps the cleanup the solver reads off the
 caller.
+
+A declaration states a parameter list, not what the callee's code does with the
+stack, so at a direct call whose callee's own returns prove its pop (the walk of
+`kuna_calleepurge.rs`, recorded on the call spec at flow) the proven pop is taken
+instead of the one the parameter list implies
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleeprotostack.rs
+(resolve_declared_extra_pop)`). This matters for the parked pieces the DWARF pass
+gives a MinGW i386 PE's own functions: GCC's DWARF names no calling convention,
+so a `__cdecl` function is laid out under the default `__stdcall` model, and
+reading its three parameters as twelve popped bytes moves every later stack
+reference in the caller by twelve. A `memset` called on one of two paths that
+merge then leaves the merged block reading a `memcpy` source from a slot nothing
+wrote, and the outgoing arguments and return addresses of later calls print as
+stores into a local struct. The `ret` of such a callee proves a pop of 4, and the
+call takes it. A callee that itself calls an import (`call puts`, through its
+`jmp [IAT]` thunk) cannot be read that far: the import's pop is unknown, so a
+callee built without a frame pointer reaches its `ret` with the stack pointer
+known only as a range, and nothing is proven.
+
+The pop is therefore taken by the strength of what states it
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleepurge.rs (PopEvidence)`),
+strongest first. *Proven*: the walk found the stack pointer exactly at its entry
+value at every return. *Return immediate*: every return the walk reaches adds the
+same amount (`ret` is 4, `ret 0xc` is 16), the walk followed every path, reached
+no `int3` and fell through into no other function, and the stack pointer at each
+return is imprecise only through calls the walk could not read. If the
+imprecision is the callee's own doing (`sub esp,eax`, a stack pointer loaded from
+memory, a return reached at a known offset other than entry), the callee is a
+stack mover and states nothing. *Declared*: what the parameter list implies.
+A proven pop is taken for every declaration. A return immediate is taken only for
+a declaration that names no convention, whose default-model layout says nothing
+about cleanup, and is read for it with `retpop` off as well
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleepurge.rs (of_declared)`):
+the call then has a declared pop either way, so the solver guesses nothing
+more. A declaration that names its convention, `__stdcall` included, keeps its
+declared pop (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleeprotostack.rs
+(resolve_declared_extra_pop)`). A callee whose returns disagree, or whose walk
+ran into an indirect jump (a return through a popped return address included),
+keeps the declaration's pop, and a model that states its own extrapop is left
+alone as before.
+
+A declaration that names no convention, for a callee that reads EAX, ECX or
+EDX before writing them, keeps its declared pop
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleepurge.rs
+(of_declared_call)`). It lays the register parameters out on the stack: GCC
+passes a local function's arguments in registers (`regparm`), and with the
+callee's true pop those phantom slots line up with another call's outgoing
+arguments.
+
+A pop taken over a declaration then stays only where it leaves the caller's
+stack model exact
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleeprotostack.rs
+(settle_declared_pops)`): every other call has a locked prototype that does
+not return, or whose pop its model, an import's or a pointer's declaration, an
+`extrapop` option, or its callee's agreeing returns state. Otherwise every
+call that took its callee's pop gets the declared one back. The solver's
+guesses for the other calls, and the arguments an undeclared callee reads,
+were made against the declared pops: a GCC frame writes outgoing arguments at
+fixed offsets, so one corrected pop among guessed ones moves where their
+arguments are read. In a MinGW function that calls `lstrcpyA` and `htons`
+through registers, `lstrcpyA` lost both its arguments, and a callee without
+debug information read the last two of its three as one. This is the rule
+`calleepurge` already applies to its own proven pops (`every_pop_settled`).
+A call through a register that its own block loads from an import's slot
+(gcc -O0's `mov eax,[__imp_X]; call eax`) counts as exact when the import's
+declaration, which `ActionDeindirect` gives it later, states its pop
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleeprotostack.rs
+(declared_import_call)`, `decompiler/crates/kuna-decomp/src/p4_calls/kuna_slotdeindirect.rs
+(register_slot)`). Without it lua's -O0 `os_setlocale` gave
+`luaL_optlstring` its declared 20-byte pop back, while the slots `setlocale`
+reads had been judged under the returns' pops, and the call read
+`luaL_checkoption`'s `2` as its `locale`.
+
+With every pop right, a GCC frame's outgoing slots line up from one call to
+the next, and two readings of a variadic call depend on that. A stack slot
+past a locked variadic call's named parameters is not this call's argument
+when, on some path back from the call, its value reaches the call through an
+earlier call's INDIRECT and that call owns the slot: it is one of the earlier
+call's named stack parameters, or the earlier call is variadic too and the
+caller wrote the slot for it after the call before it
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_varargstale.rs (stale)`). A
+call without a locked prototype owns nothing here. The walk reads the slot at
+its own offset through the wider ranges heritage joins it into, and both
+readings apply only in a function whose every pop is exact
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleeprotostack.rs
+(every_pop_exact)`); where one pop is guessed, one path's slots can sit against
+another's and a slot the caller wrote would read as stale. lua's
+`luaO_pushfstring(L,"%s near %s",msg,tok)` after
+`luaO_pushfstring(L,"%s:%d: %s",buff,line,msg)` no longer reads the first
+call's fifth argument as its own, nor `lua_pushfstring(L," in main chunk")`
+an earlier call's third argument. And where heritage joins a
+slot past the named parameters with a named one into one range (an earlier
+call's `double` was written across both), the range yields a trial for each
+whole slot past the named ones, the SUBPIECE of the range
+(`decompiler/crates/kuna-decomp/src/p3_dataflow/heritage.rs
+(guard_vararg_tail_input)`). Without it `luaL_error(L,"stack overflow
+(%s)",msg)` after `luaL_checkversion_(L,502.0)` lost `msg`, which overlaps the
+`double`'s upper half. The same join leaves a tail trial wider than a slot when the
+range lies wholly past the named parameters. `ActionParamDouble` splits such a
+trial at its low piece when its value is a PIECE of what the caller wrote
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_varargstale.rs
+(split_tail_pieces)`), the first arm of upstream `ActionParamDouble` limited to
+a locked variadic call's tail: wine's `TRACE("%p, %p\n",iface,stream)`
+printed the two pointers as one `CONCAT44` once a later call's `double` joined
+their slots. The other way round, heritage refines a `double` or a 64-bit
+integer into two slot-sized writes when an earlier call's `double` covered one
+of its slots, and the call gets a trial per slot. `ActionParamDouble` joins two
+such adjacent tail trials back into one
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_varargstale.rs
+(join_tail_halves)`), the join arm of upstream `ActionParamDouble`. Where the
+call's format is a constant, immutable printf string, its conversions decide
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_varargstale.rs
+(format_layout)`): `%f`, `%g`, `%lld` and msvcrt's `%I64d` take 8 bytes, the
+join is made at those, and the split is not made inside them. The last named
+`char *` is read as a format only on evidence: the callee's name contains
+`printf`, or its declaration names the parameter `fmt` or `format`. An
+`execl`-style `vjoin("%lld",s,NULL)` walks a list of strings, and reading its
+first one as a format printed `s` and `NULL` as one 64-bit argument. A format
+that may name a long double (`%Lf`) is not read, since its size depends on the
+C library. Without a format to read, only consecutive pieces of one value
+(SUBPIECEs of it at consecutive offsets, of any size) join, and they do not
+split; a `%Lf` long double arrives as a 4-byte and a 6-byte piece. The slot
+rules (`stale`, the heritage guard, the split and the join) run only on x86-32
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_varargstale.rs (lined_up)`),
+where callee pops decide whether the slots line up. On x86-64 every pop is known
+already, and joining a stack-passed long double's 8- and 2-byte pieces changed
+coreutils `human_readable` (`sprintf(buf,"%.1Lf",v14,v16)` at -O0). There the
+format-string resolver declares the `%Lf` as one 10-byte argument instead
+(chapter [01](01-program-prep.md), `formatstring`).
+`mylog(0,"%f %d\n",s[k].d,k)` after `takes_d(k,s->d)` printed the `double` as
+`SUB84(s[k].d,0)` and its shifted high half, and `sprintf(buf,"%I64d|%d",x +
+1,a)` printed `x + 1` as two words.
 
 The same park is read a second time, at de-indirection. `ActionDefaultParams`
 runs once at the head of the function, when a `call dword ptr [IAT slot]` is
@@ -5723,9 +6544,32 @@ output: when it is computed from a narrower piece of the call's second register,
 as a Cortex-M `uxtb r1,r1` is, the call can still lose that register and leave it
 an uninitialized local (GH-851).
 
-`tests/stages/kuna-retcallhalf.xml` pins the ARM callers and the four controls
-(the `smull` word, the hardening zero, the dummy pop and the `svc` argument) in
-single-function mode, and `kuna-cli/tests/call_result_pair_returns.rs` compiles
+A first register the RETURN already takes is held to the same terms. Once a
+callee states its result, as `protoorder` makes it do in `decompile-all` and a
+single-function run does for a callee whose result the function hands back, the
+call's output reaches the RETURN as a value upstream accepts, and the second
+register is still scored on its own. `kuna_retcallhalf::drop_stray_second` runs
+once the `passthrough` claim has settled. When exactly two trials are active, of
+one width, in little-endian registers, and the model returns one of them alone
+and not the other, the first's value at every live RETURN is a call's result (its
+output, its INDIRECT creation, or a phi of those) and the second's is not, the
+second is dropped only when, at every RETURN, it is the unused word of a
+widening multiply (`dead_multiply_word`): its instruction's p-code multiplies
+into a product twice its width and writes another register the function reads,
+and nothing but a RETURN reads the word. `bl g32s; smull r1,r3,r2,r4; ...; pop
+{r4,pc}` then returns `g32s`'s result alone, not `CONCAT44(junk,g32s(a0))`. Any
+other second word stays. A pair load writes two registers as well, and its
+second is the high half the function returns: gcc's Thumb `bl g; ...; ldrd
+r2,r1,[r1]; pop {r3,pc}` and AArch64's `ldp x3,x1,[x1]` return
+`CONCAT44(hi,g())`. A zero stays: `bl g; mov r1,#0` is a zero extension as well,
+and by then dead code has removed the rest of a `-fzero-call-used-regs` scrub
+that would tell the two apart.
+
+`tests/stages/kuna-retcallhalf.xml` pins the ARM callers and the controls in
+single-function mode: the dummy pop and the `svc` argument stay `void`, and the
+callers holding the `smull` word and the hardening zero return the result `g32s`
+states, without the `smull` word, while `ldpair` (`ldm r3,{r1,r2}`) returns the
+loaded high word beside it. And `kuna-cli/tests/call_result_pair_returns.rs` compiles
 the ARM, MIPS and i386 output of `decompile-all` back with gcc and clang and runs
 it against the source.
 
@@ -6052,6 +6896,114 @@ purely to preserve it across a call and pops it into a *different* register that
 it then returns; nothing local distinguishes that from the alignment idiom, and
 this rule reads it as maintenance.
 
+The same record holds the registers the function writes only with pops, none
+directly after a push, and never pushes
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_retpushedhalf.rs
+(is_cleanup_pop)`). Such a pop frees stack space: GCC frees a four-byte argument
+with `call f; pop edx`, and `-Os` frees its frame with `pop edx; pop ecx` before
+`ret`, so the register holds whatever the slot held. A returned high half in
+such a register is not placed, and neither is one read back from a stack slot
+that some call in the function takes as a named stack parameter, which the
+callee owns (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_returnuncomputed.rs
+(strip_uncomputed_return_piece)`). An old MinGW
+`std::messages::_M_convert_from_char` calls `std::string::string(this)`, pops
+`edx` and returns `this` in `eax`; once the constructor's pop is right, the
+popped `edx` is `this` as well and the function returned `CONCAT44(this,this)`
+as an `unsigned long long`. lua's regparm `check_next1`, whose `edx` is also
+written before the call, popped the slot that held `luaZ_fill(z)`'s argument
+and returned `CONCAT44(z,1)`. A `push 1; pop edx` sets its register and keeps
+its value. The rule is a heuristic and reads only the function itself: a
+hand-written `push ecx; call g; ...; pop edx; ret` whose caller reads EDX as
+the high half of a 64-bit result is the same instructions, and it loses that
+half and the parameter that fed it. No compiler output in the corpora has
+that shape, while Delphi's and GCC's 32-bit functions use it to free stack
+space, so the rule takes the common reading.
+
+#### (kuna) The register an epilogue pops to release the frame (`kuna_epiloguepop.rs`)
+
+`float f(void *p, unsigned i) { double d = *(double *)((char *)p + 0x108);
+return ((float *)&d)[i]; }` is, from clang for Win64 (and for x86-64 System V
+without a red zone), `push rax; vmovsd xmm0,[rcx+0x108]; vmovsd [rsp],xmm0; mov
+eax,edx; vmovss xmm0,[rsp+rax*4]; pop rax; ret` (GH-1969). The `push rax` and
+`pop rax` are the function's eight-byte frame, and the spill overwrote the
+pushed slot, so at the RETURN `rax` holds the double's bits and `xmm0` the
+selected float. Both trials pass ancestor realism and `ancestorOpUse`, and the
+output model's fallback prefers the general class, so the function printed
+`unsigned long long f(void *a0) { return ((unsigned long long *)a0)[0x21]; }`:
+the index parameter and the indexed read were dead. The same happens to every
+float function clang gives an eight-byte frame and a call: `float twice(float x)
+{ g(); return x * 2.0f; }` is `push rax; movss [rsp+4],xmm0; call g; movss
+xmm0,[rsp+4]; addss xmm0,xmm0; pop rax; ret` and printed `unsigned long
+twice(unsigned int a0)` returning the spill slot, and i386's `push eax` ...
+`pop eax` around an x87 result returned the argument's bits from `eax`.
+
+GCC and LLVM pop into a register to release stack, and choose one that is dead
+there. The one pop they aim at a live register is clang's minimum-size (`-Oz`)
+constant, `push imm8; pop rax` for `return 5`. `kuna_epiloguepop::note_pops`
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_epiloguepop.rs`) runs right
+after `ActionReturnRecovery` scores the output trials for the first time, while
+each RETURN still reads the register the instruction wrote, and marks a trial
+when:
+
+* its value at every live RETURN is the write of a single-register pop: copied
+  out of the instruction's temporary, or written directly, by a LOAD whose
+  address is the stack pointer, in an instruction that also adds the loaded
+  width to that same stack pointer (`kuna_epiloguepop.rs (popped)`), and that
+  stack pointer was not set by a `push` of an immediate, an instruction that
+  STOREs a constant through it (`kuna_epiloguepop.rs (pushed_constant)`); and
+* another trial, in an output entry of a different storage class (`xmm0`,
+  `ST0`), is already active on that pass (`kuna_epiloguepop.rs (rival)`).
+
+The first pass still sees the frame's stores. A float the function stores into
+the slot the pop reads, as when an eight-byte `struct { float f; int i; }` is
+built in the frame and returned in `rax`, has a STORE among its uses and is not
+active yet, so nothing is marked and the struct keeps its return.
+
+After the last scoring pass, before the output map,
+`kuna_epiloguepop::yield_to_other_class` makes a marked trial inactive when its
+rival is still active and the output model, given the trials without it,
+returns something. The float then stands alone: `unsigned int f(void *a0,unsigned
+int a1)` returns `((unsigned int *)&v1)[a1]`, as the red-zone build of the same
+function always did, `twice` is `float twice(float a0) { g(); return a0 + a0; }`,
+and the i386 one returns `ST0`.
+
+A pop with no rival is unchanged: `pushfq; pop rax; ret` still returns the flags,
+and a function that only moves a double through `xmm0` to memory before `pop rax`
+keeps `rax`, since that `xmm0` is not active. A popped second register of an
+`edx:eax` or `rdx:rax` pair with no float beside it is left to the pair rules
+above. Beside an active `ST0`, the popped `edx` of MSVC's x87 CRT helpers (`push
+edx; fstcw [esp]; ... pop edx; ret`) is dropped as well, and `eax`, which those
+helpers set as a status, still outranks `ST0` in the model's fallback. The rule
+is always on. A constant popped into `rax` stays the return beside an active
+`xmm0`: clang `-Oz` builds `int f(volatile float *p) { (void)*p; return 5; }`
+as `movss xmm0,[rdi]; push 5; pop rax; ret`, and the discarded read leaves an
+active `xmm0` that would otherwise take the return. What the rule cannot
+separate is hand-written code that leaves a dead float in `xmm0` while returning
+a register value it pushed and popped back into `rax`.
+
+GCC keeps its frames with `sub`/`add`, so over the decbench x86-64 binaries at
+O0 and O2 and the ARM firmware at O2 (497 images) the rule never fires. Built by
+clang, zlib, SQLite and SDL's libm (shared objects, Win64 and i386 COFF objects)
+change nothing; 83 SDL sources at O2, O1, Os and O2 without a red zone change 24
+functions, all float returns that printed the popped slot (`SDL_acos`,
+`SDL_round`, `SDL_GetDisplayContentScale`, `SDL_GetSurfaceHDRHeadroom`, i386
+`SDL_sqrtf`), and the parameter lists of the 22 System V ones match their DWARF
+before and after. Over 240 PE images (148,269 functions) 22 functions change in
+four i386 images, all MSVC x87 CRT helpers: the `fprem` and truncation helpers
+now return `ST0`, and the `cos`-style helpers drop the popped `edx` half. Where
+`ST0` becomes the return, the helper's `edx` flag argument, which the `ST0`
+result depends on, becomes a parameter, and the `__fastcall` model puts the
+`ecx` the helper only saves before it.
+
+`tests/stages/kuna-epiloguepop.xml` pins the issue's function, a Win64 float
+array returned by index, the two controls and the frame-built struct; `kuna-epiloguepop-sysv.xml` pins
+`twice`, the issue's function without a red zone, which must read as its
+red-zone build, and the `-Oz` constant beside a discarded float read;
+`kuna-epiloguepop-x87.xml` pins the i386 `twice`. In
+`decompile-all`, clang's `float v1(void) { return (float)geti(); }`
+(`floatparam_retreg_clang_O2`) printed `unsigned long sub_11c0(void)` returning
+the popped slot and now prints `float sub_11c0(void)`.
+
 #### (kuna, rustc) The two-register `ScalarPair` return (`rustabi`)
 
 rustc returns a `Result`, an `Option`, a slice or a fat pointer whose layout it
@@ -6161,6 +7113,47 @@ reuse an absence claim made under a different flow contract. Writes recorded
 before a terminal call remain conservative veto evidence, and explicit call
 effect overrides still take precedence. No no-return fact is inferred from a
 void declaration. Nothing is probed unless the rule is live.
+
+A walk that stopped at a returning direct call and nowhere else records that
+it did (`CalleeReturnWrites::stopped_at_call`), and for such a callee the
+driver also reads its call tree (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_callkeep.rs
+(seed)`): each body of the tree is decoded once more, past its returning
+direct calls (`kuna_rustabi.rs (probe_body_through_calls)`), and the union of
+their writes is cached per image beside the walk. A complete tree is
+rechecked against the no-return verdicts of every call it read before it is
+reused; an incomplete one proves nothing whatever those verdicts are now, and
+is reused as it is. The tree is not read when the walk
+already wrote some of the call's return storage, and a body's decode stops,
+incomplete, at its first write to that storage (`kuna_callkeep.rs
+(return_storage)`): the only rule that reads the tree needs all of it
+untouched, and most callees return a value. The walk's own summary is unchanged,
+so every rule that reads it answers as before; only the return-storage proof
+of chapter 03 reads the tree.
+
+The argument registers have trees of their own
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_argkeep.rs (seed)`), read
+only where a later call could take the register: from each direct call, the
+raw p-code after it is scanned forward, each block's own ops and then every
+block after it, nearest first, for a path on which no op writes the register
+before a direct call whose callee reads it. A path goes on past such a call, as
+the value may cross it to the next reader, and ends at an indirect call, a user
+op, a return, an indirect jump or its fourth direct call; the scan stops after
+160 ops and 12 blocks. Every proof above is asked only for a register and a
+reader the scan recorded past the earlier call (`kuna_argkeep.rs
+(scanned_to)`), which keeps the bodies out of every call that carries nothing.
+For each register so
+carried, the tree of a callee whose walk stopped at a returning call is read
+with its decode stopping at the first write of that register
+(`kuna_callkeep.rs (read_register_tree)`), and cached per image by callee and
+register apart from the return-storage trees. The scan also records which call
+reads the register. x86-64 gcc's `RDX` is killed at every call by the
+convention, being the second half of a returned pair; the heritage guard keeps
+it across a call whose callee never writes it when the scan found such a
+reader (`kuna_argkeep.rs (keeps_for_reader)`), which the value-returning arm of
+the return-storage proof refuses for want of one. Whether a callee's tree never
+takes a register is read only where the callee's own walk hands the register,
+unwritten, to a direct call: for the registers the scan carried past the callee,
+and for the argument registers after the one a reader it found reads.
 
 When the classification says `ScalarPair`, `build_call_output_pair` completes the
 stubbed multi-trial branch: the CALL gains the `join`-space output covering both
@@ -6593,6 +7586,15 @@ is refused outright wherever the caller holds evidence the fold cannot weigh
   node pointer `int8`. The refusal is kept to headless records: applied to every
   synthesized record it also refused offset-0 records a function was right to
   take (grep `-O2` `kwsprep` printed eight more casts).
+- **Under `structheadless`, the caller reads bytes a headless record leaves as
+  filler.** An access through the family that overlaps an `undefined1` filler
+  member of a callee's headless record refuses the record
+  (`kuna_structheadless::reads_filler`). A one-byte read there lands on one
+  element of the filler array and passes the member rule above, but the record
+  never claimed those bytes -- most often they are the first member, which no
+  headless record has -- and taking it printed betaflight's `SCSI_ProcessCmd`
+  `switch(*a2)`, on the command byte its handlers read past, as
+  `switch(a2->field_0x0[0])`.
   The same option adds the one fallback in this list: a callee's headless
   record refused for any reason is offered again as `void *`, held to every
   refusal above (`kuna_structheadless::bare_pointer_for`). A headless record is
@@ -6713,6 +7715,19 @@ is refused outright wherever the caller holds evidence the fold cannot weigh
   grid the merge's scale leaves. A word loop over a loop-carried offset followed
   by a byte tail (`*(uint64_t *)(b + i) ^= k` stepping `i` by 8, then `b[i] ^= 1`)
   keeps the vote; refusing it printed the buffer as a `long`.
+
+These refusals are asked again for every stated call input on every pass of the
+type inference, and many of them walk the same values: at -O0 one stack
+variable's phi web is the family of every call it is passed to, and a stated
+call result (`callrettype`) takes its family three times. Inside one pass of
+`build_localtypes` the data-flow graph and the local scope cannot change: every
+vote reads the function through a shared reference, and the pass writes only
+temporary types. So within the pass a varnode's family, whether it is a frame
+address, the frame regions, and whether a frame varnode lies inside an
+aggregate or an indexed region are each computed once and then reused
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_votememo.rs`). Nothing is
+remembered from one pass to the next, so every vote gets the answer the walks
+would give it.
 
 The callee's recovered RETURN type is not stated. It has no competing evidence at
 the caller — the call's result is a new value — so a wrong one spreads through
@@ -6841,7 +7856,12 @@ The shape of the park is what answers it: **the parked list is a floor, not a
 ceiling.** The pieces name the first slot past the recovered parameters as the
 start of a variable tail (`PrototypePieces::first_var_arg_slot`), which is the
 one shape `func_link_input` treats as locked *and* input-active (`if !inputlocked
-|| varargs`). The recovered types bind the slots that were recovered and the
+|| varargs`). A MIPS model whose variadic rules would move one of the recovered
+parameters (O64 passes every float of a variadic call in the GPRs) marks the
+prefix with `PrototypePieces::RECOVERED_INPUT_TAIL` instead
+(`kuna_protoorder.rs (parked_tail)`): the call spec keeps the same locked and
+variadic shape, but the model rules read the prefix as fixed arguments, so a
+recovered `double` stays in `f12` during storage validation and at every call. The recovered types bind the slots that were recovered and the
 caller's own recovery still runs for everything past them, so no call is
 truncated to the parked list any more; over the same twelve binaries that class
 goes from 639 arguments at 216 sites to zero.
@@ -7037,6 +8057,40 @@ argument. With `_helper` stated as well, `passthrough` passes `_helper`'s result
 to `_helper2` (*A result handed to the next call*, below), and `_helper`'s
 stated `int` parameter types `a0`.
 
+A call whose result a RETURN hands back is not always a tail jump. A forwarder
+that passes a stack argument keeps its frame across the call (clang -O2
+`getopt_long` is `push %rax; push $0; push $0; call internal; add $0x10,%rsp;
+pop %rcx; ret`), so nothing stated `internal` and the function printed `void
+getopt_long(...) { internal(a0,a1,a2,a3,a4,0,0); }` while `decompile-all`
+printed `return internal(...)`. With `passthrough` on, the bootstrap also
+recovers, within the same four, the direct callee of each CALL that produces a
+RETURN's value with nothing between them touching the convention's first
+general output register (`returned_calls`; gcc's `pop %rdx` after the call
+touches only the pair's high half). It keeps only that callee's output
+(`Architecture::kuna_returned_outputs`, read through
+`Funcdata::kuna_stated_output` by the passthrough return claim, *The tail
+call's result* below), not its inputs or types, so the call site recovers its
+arguments exactly as before. A raw Thumb image skips these callees: there a
+caller that reads the return register decides whether a wrapper returns
+(`with_caller_return_types`), which bounds each callee by its declared extent
+and declines one whose directives cannot be replayed alone. A whole
+`decompile-all` of a raw image takes the callee-first order instead, where each
+callee's `protoorder` statement carries its output. A callee recovered `void`, one that returns a value
+on some paths only and one that ends in a call that does not return state no
+output, and the function stays `void`. So does an x86 function whose call is
+followed by gcc's `-O0` end of a `void` function (`void_call_end`: `call f;
+nop; leave; ret`, or `pop %rbp` for `leave`), in either mode: gcc emits that
+`nop` after the last call of a function that returns nothing, and `return
+f();` ends `call f; leave; ret`. A `void` function whose last act calls a
+value-returning callee gains that value, as it already did in `decompile-all`.
+Over the decbench x86-64 programs at O0, O2 and O2-noinline, the 32-bit ARM
+firmware and two AArch64 programs (81,738 functions decompiled one at a time),
+1,009 functions DWARF declares returning a value gained it and 120 declared
+`void` did, every one as `decompile-all` prints it. Such a function also prints
+its call the way `decompile-all` does: an argument read from memory, or the
+result of an inner call, is assigned to a local before the `return`
+(`v1 = sub_401190(0); return sub_4011b0(v1);`).
+
 A `decompile-all` that selects part of the binary (`--addr`, `--functions`,
 `--limit` and the triage filters) and `kuna decompile --json` have no
 callee-first order behind them either: `callee_first_decision` takes that order
@@ -7056,7 +8110,7 @@ instructions; with no instruction bound it costs 5.0% and changes one line more.
 
 ### (kuna) `passthrough` — the register a function forwards to a callee that reads it
 
-(kuna) `passthrough` (default on,
+(kuna) `passthrough` (default `bodies`: on except the declared-import result,
 `decompiler/crates/kuna-decomp/src/p4_calls/kuna_passthrough.rs`) reads the
 statement `protoorder` makes in the one direction `types` never takes: it lets a
 callee's recovered parameter list add an argument at a call site, and so a
@@ -7080,7 +8134,8 @@ at a direct, unlocked, non-variadic CALL is an argument when all of these hold:
 - the callee's recovered prototype (`RecoveredTypes`, stated by `protoorder` for a
   callee decompiled first) has a parameter starting at `R`;
 - that list is one `lock` would accept as an **arity claim**, or every register
-  it names is one the callee's body takes (*What a body takes*, below)
+  it names in `R`'s register file is one the callee's body takes (*What a body
+  takes*, below; *A gap stops its own register file* says what a file is)
   (`RecoveredTypes::arity_sound`, computed only while the option is on): every
   parameter is in a register, the callee's body does not read the register its
   next parameter would arrive in (a variadic's register-save prologue does,
@@ -7262,9 +8317,16 @@ entry walk decides, because it follows constant branches (betaflight's
 and its callers would otherwise all gain the argument), with the statement's
 hand-offs added for what it cannot see past a call. An arity-sound list asks the
 walk's `proves_input` as before; any other list must have every register it names
-taken by the body, read on its low byte other than by a store or an alignment
-push -- a list with a register the body never takes in the middle
-(`microsISR`'s recovered `r1`) or at the end is not evidence. Where the walk is
+in `R`'s register file taken by the body, read on its low byte other than by a
+store or an alignment push -- a list with a register the body never takes in the
+middle (`microsISR`'s recovered `r1`) or at the end is not evidence. A register of
+another file is not asked: Debian 12 armhf libasan's
+`__interceptor_modf.part.0` hands the `d0` it is recovered with to an indirect
+call, or saves it around one, so its entry walk sees no read, and that says
+nothing about the `r0` the convention fills apart from it; and glibc MIPS
+o32 libm's `lgamma_r` hands its leading `$f12` to `__lgamma_r_finite`,
+whose recovered list also names the `a0` and `a1` the double consumes, which
+its body never reads. Where the walk is
 incomplete, the first-heritage record answers. A function **calling itself**
 asks its own record and its own entry walk; there is no statement yet, and the
 registers its call can take are the model's argument registers up to the
@@ -7286,6 +8348,32 @@ DWARF prototype fall from 251 to 130, and no function loses an argument or
 gains an uninitialised local. A hole is still declined (`no_hole_before`), and
 two functions calling each other state nothing for the one decompiled first.
 
+**A statement that names a core register its body does not take.** Under the
+rule above, such a list gives no core register at all when it is no arity
+claim. The callee is then read as one that stated nothing for its core
+registers (`refuses_core_registers`): its body run (below) is the list, and
+a register of another file is still asked of the statement. A register the
+statement's body only feeds to a variadic tail (`vararg_tail`) is refused
+before the body is asked. ChibiOS -O2
+`chCondWaitTimeoutS(cp, timeout)` saves `r3` as an alignment pad, which its
+call to `chSchGoSleepTimeoutS` reads as a fifth, stack argument, so it is
+recovered with four parameters, the whole Cortex-M register file, of which
+its body reads two. Its wrapper `chCondWaitTimeout` (`chSysLock();
+chCondWaitTimeoutS(cp, timeout); chSysUnlock();`) forwards `r0` and `r1`
+untouched. In a callee-first `decompile-all` it printed `void
+sub_80021b4(void)` and `sub_8002168();`, and `--option protoorder off`
+printed both arguments. Over 96 debug-stripped Cortex-M firmware binaries
+(decbench O0, O2 and O2-noinline: betaflight, cleanflight, ChibiOS,
+crazyflie, FreeRTOS, libopencm3, NuttX, RIOT), 527 functions change:
+- 61 functions reach the parameter count of their DWARF prototype, and 133 call
+  sites reach the argument count of their callee's.
+- 3 functions and 42 call sites move closer without reaching it.
+- No function or call site moves away from DWARF.
+
+Over 167 x86-64 and x86 binaries one function changes: iproute2 -O2-noinline
+`bpf_program_load` takes its six DWARF parameters. Over ARM u-boot O2 and
+O2-noinline, 33 functions change, and none moves away from DWARF.
+
 **A callee that stated nothing.** Without a statement -- a single-function
 decompile, a stage test, a callee `protoorder` did not reach -- the callee's
 own body stands in for it, on the evidence `calleearitybody` reads. Its list is
@@ -7296,15 +8384,27 @@ the body leaves untouched before a direct call, one that call's target takes:
 `reads_through_calls` is taken for an unstated callee too, and an unstated
 target's take is the same run of the default model's registers read off its
 own body. A register the body only spills with a single ARM or AArch64
-store, or in a multi-register store on ARM, ends the run. A run that reaches
-the model's last general-purpose argument register is no list at all, the
-`RegisterFileFull` decline a stated list gets: gcc's x86-64 variadic
-register-save prologue (`mov %rsi,0x28(%rsp)` .. `mov %r9,0x48(%rsp)`) and
-clang's AArch64 one (`stp x1,x2,[x29,#-120]` .. `stur x7,[x29,#-72]`) read
-every register after the named ones, and so does, through the call, every
-function that reaches such a callee on an error path: without the decline
-gcc -O2's `int g(long x) { return f(x) + 3; }`, whose `f` calls a variadic
-`err` when `x > 5`, printed `f(a0,a1,a2,a3,a4,a5)`, and a single-function
+store, in a multi-register store on ARM, or in an AArch64 `stp` pair at an
+address the instruction computes from the stack pointer, ends the run (a
+pair filling a record, `stp w2, w3, [x0, #4]`, is a read). An AArch64
+variadic register save stores in pairs, gcc's as `stp x1,x2,[sp,#0x178]` ..
+`stp x5,x6` then `str x7`: counted as reads, its pairs made a run of
+`x0`..`x6`, one short of the full file, and a single-function decompile of
+a gcc sqlite3 shell's `tryToCloneData(p, newDb, zTable)` printed seven
+parameters and `sqlite3_mprintf("SELECT * FROM \"%w\"",a2,a2,a3,a4,a5,a6)`.
+A pair ends only this run (`only_paired`): every other reader of the entry
+walk still counts it as a read, since a pair before a call can be a spill
+the walk never sees reloaded (sqlite3 `windowCodeRangeTest` saves its fifth
+and sixth arguments with `stp w5, w4, [sp, #0x60]`, and `calleereadarg`
+still passes its sixth). A run that reaches the model's last
+general-purpose argument register is no list at all, the `RegisterFileFull`
+decline a stated list gets: gcc's x86-64 variadic register-save prologue
+(`mov %rsi,0x28(%rsp)` .. `mov %r9,0x48(%rsp)`) and clang's AArch64 one,
+which stores at the frame pointer (`stp x1,x2,[x29,#-120]` .. `stur
+x7,[x29,#-72]`), read every register after the named ones, and so does,
+through the call, every function that reaches such a callee on an error
+path: without the decline gcc -O2's `int g(long x) { return f(x) + 3; }`,
+whose `f` calls a variadic `err` when `x > 5`, printed `f(a0,a1,a2,a3,a4,a5)`, and a single-function
 decompile of x86-64 and AArch64 dash gave `stalloc`, `growstackblock` and
 `setstackmark` six or eight arguments. The decline is lifted at one call: where
 the caller stores a value into the callee's first stack-argument slot between
@@ -7315,8 +8415,8 @@ moves followed back and the call instruction's own return-address push
 skipped). The convention passes an argument on the stack only past a full
 register file, so there the whole run is the list. A store of a register
 (`mov %rbx,(%rsp)`) is no such argument. Before heritage a temporary is not
-yet linked to the op that wrote it, so a store through an address computed
-into one (`mov $0,0x8(%rsp)`, ARM's `str r3,[sp,#0]`) is not seen. A `push`
+yet linked to the op that wrote it, so on x86 a store through an address
+computed into one (`mov $0,0x8(%rsp)`) is not seen. A `push`
 counts unless it is a prologue's push of a register that is no argument
 register of the callee's model (`prologue_push`: the instruction COPYs the
 register into the temporary it stores, and nothing back to the function's
@@ -7331,8 +8431,69 @@ parameter on the stack that way (tar's `_getopt_long_r` is `push $0; push
 %r9; xor %r9d,%r9d; call`), as is a register the function computed. clang -O2's
 `getopt_long(argc,argv,opts,longopts,index)`, which forwards five registers to
 a seven-parameter `internal` and passes `0, 0` in `r9d` and `[rsp]`, printed
-`internal();`. A body the walk cannot finish -- an import, a thunk, a body past the
-budget -- states nothing, as before. The argument is as wide as the body reads
+`internal();`. The decline is lifted the same way one call further in, at a
+call the callee's body makes: the entry walk follows the stack pointer from
+the callee's entry and records each store it can place against it, through
+the stack pointer or a temporary computed from it
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_calleedeadarg/stackargs.rs
+(Stored)`), and at a direct call whose first stack-argument slot of the
+default model the path stored into, the target's run stands whole for the
+reads `reads_through_calls` takes from it. The store is told apart on the
+terms above: a register stored as it stands is a spill, whether the store
+names the register or the temporary a 64-bit move copies it into, so of a
+register's value only a push passes an argument; a pushed register the
+path never wrote that is no argument register of the model is a save or an
+alignment pad, and a format call the resolver says reads no stack argument
+has none. gcc -O2's tar
+`rpl_getopt_long` is `sub $0x10,%rsp; xor %r9d,%r9d; push $0; call
+rpl_getopt_internal`, and `rpl_getopt_internal` reads none of the argument
+registers before it pushes its own stack argument and `&getopt_data` and
+calls `_getopt_internal_r`, whose body reads all six; that run was no list,
+so the forwarder took nothing through its call and a single-function
+decompile printed `return rpl_getopt_internal();`, while `decompile-all`,
+which states the callees first, printed all seven arguments. A forwarder
+whose pushed `%rbx` sits in that slot (`pid_plus` above, called through
+`twice_pid`) still takes only its own `rdi`, and so does one that stores
+clang's stack canary there (`push %rax; mov %fs:0x28,%rax; mov %rax,(%rsp)`
+before the call): were the canary a stack argument, the forwarder's run would
+be the whole register file, which its caller declines, and `twice_cnt` would
+call `cnt_plus()`.
+
+ARM, AArch64, PowerPC and RISC-V have no push to pass an argument with: their
+compilers store every stack argument from a register, so on those targets
+(`stores_registers_as_arguments`) a register the caller wrote since the last
+call, branch or block start is an argument in that slot (`written_before`),
+and the address a store goes through is followed back through the temporaries
+its own instruction computes (`stack_offset`: ARM's `str r4,[sp]` adds 0 to
+`sp` in a temporary, `strd r4,r4,[sp,#4]` copies the sum once more). The
+entry walk counts a register the path wrote the same way. gcc -O2's Thumb
+`getopt_long` is `ldr r4,[sp,#24]; str r4,[sp]; movs r4,#0; strd
+r4,r4,[sp,#4]; bl internal`, and `internal` stores four registers into
+`internal_r`'s stack arguments before its `bl`; a single-function decompile
+printed `internal();` and `internal_r() + 1`, and `decompile-all`, whose
+forwarded registers then needed the caller's own store in the slot to keep a
+stack argument, printed four of the seven arguments. Both now print all of
+them, and `getopt_long` returns `internal`'s result (*returned callees*, in the
+bootstrap above), as do AArch64, PowerPC and ARM-mode builds of a
+nine-argument chain. A
+register the caller did not write since the last call (an incoming value
+saved in the slot) is still no argument, and neither is any register stored
+for a callee that declines the convention's last argument register, by a
+`protoorder` statement that names only other registers or a complete body
+decode that never takes it (`takes_short_of_stack`): a stack argument is
+passed only past a full register file, so the slot is then the caller's own
+local. PowerPC gcc zeroes a struct
+at `8(r1)` through `r10` before zstd's seven-argument
+`ZDICT_addEntropyTablesFromBuffer_advanced` call (`li r10,0; stw r10,8(r1)`),
+which otherwise read as an eighth register and three stack arguments. The entry walk also passes the mode
+switch a Thumb `bl` makes before a CALL it hands a stack argument (a user op
+with no output, no trap, and a direct CALL after it in its own instruction),
+where it used to end the path and lose the call. MIPS stays on the x86 terms: o32 code saves
+the global pointer it computed into the first stack-argument slot around each
+call (`sw gp,16(sp)`), which a written register would count.
+
+A body the walk cannot finish --
+an import, a thunk, a body past the budget -- states nothing, as before. The argument is as wide as the body reads
 it on a little-endian register file; on a big-endian one it is the whole
 register. All of the evidence above applies unchanged, with two additions,
 because the run is bounded only by what the walk saw. The finished list must
@@ -7373,6 +8534,34 @@ argument, never an argument on its own), and the pass acts twice outside it:
   stopping at the first one the function does not forward. The final list must
   be a leading run of the stated one, and a list holding a stack argument is
   left alone.
+
+**A gap stops its own register file.** Parameters are positional within one
+register file, not across files the convention fills independently
+(`kuna_passthrough.rs (extension_past_gaps)`). AAPCS-VFP, AAPCS64 and SysV
+x86-64 allocate float and core argument registers apart, so a stated `d0` or
+`xmm0` parameter the call does not get -- typically one the callee recovered
+as an integer, which the evidence above declines to forward because a
+float-register parameter of integer type is no claim about its kind -- leaves
+every core register after it where it was. Stopping at that first stated
+register dropped every forwarded argument behind it: Debian 12 armhf
+libasan's `__interceptor_modf` is `b __interceptor_modf.part.0`, and with the
+callee recovered as `double part.0(unsigned long long a0,unsigned int a1)`
+(`a0` in `d0`) the wrapper printed `void modf(void)` and the call
+`__interceptor_modf.part.0()`, where `--option protoorder off` kept `r0`.
+gcc -O2 x86-64 `f(double x,int *p)` that moves `x` with `movq %xmm0,%rax` is
+recovered `(unsigned long a0,unsigned int *a1)`, and its tail-calling wrapper
+printed `f()` the same way. A register file is the type class of the model
+input entries the register overlaps, with grouped entries one file, as
+upstream's resource sections count them. So a stated register the call does
+not get stops the extension for the later stated registers of its own file
+only. A register of another file is taken only while the model assigns the
+list kept so far (the settled list included) to exactly its stated storage at
+the callee's stated types. Where a float slot also consumes a core one, the
+register sits elsewhere once the gap is removed, and the extension does not
+take it: Windows x64 groups `xmm0` with `rcx`, and MIPS o32 rules make a
+leading float consume `a0`/`a1`. The pass still never forwards the declined
+float register itself, so the wrapper prints `modf(unsigned int a0)` with
+`__interceptor_modf.part.0(a0)`, as with the option off.
 
 **A forwarded register fills its slot.** A register trial the scoring leaves
 inactive because it stands on the function's own value -- its input Varnode, or
@@ -7499,6 +8688,127 @@ callee states, under `narrowret`, that it zero-extends its value: a wrapper
 that tail-calls a `uint8_t` callee on one path and a sign-extending `int16_t`
 one on the other is not declared to return either half-word, which its callers
 would then extend as the binary does not.
+
+When a narrower callee does not state that it zero-extends, the claim takes the
+**narrowest** stated width instead (`narrowest_tail_width`). A tail jump hands
+back what its callee leaves, so statements that differ mean either that one of
+them is wrong or that the function is `void`. The usual cause is a wider
+statement read from a zero-extending 32-bit write: `mov $-1,%eax` leaves
+`0xffffffff` in `rax`, and the callee is recovered as an `unsigned long`
+beside a sibling stated `int`. openssh `globexp1` tail-jumps to `glob0` and to
+`globexp2` (which calls it back), one stated `int` and the other `unsigned
+long`; it printed `void` (DWARF `int`) and now returns `int`, as do iproute2's
+`do_iprule` family (whose `iprule_list_flush_or_save` returns `0xffffffff`),
+openssh `channel_setup_local_fwd_listener` and readline
+`rl_delete_or_show_completions`. Like the rest of this claim it is a judgement,
+and it is wrong in two cases. A `void` function whose callees do return
+different widths is handed the narrower: perl's `Perl_write_to_stderr`
+tail-calls `Perl_magic_methcall` (an `SV *`) and `PerlIO_flush` (an `int`) and
+prints `unsigned int`. And a 64-bit callee whose value is a zero-extended 32-bit
+result (`long f(long *g) { return (unsigned)g[1]; }`, `mov 8(%rdi),%eax`) is
+stated four bytes, so a `long` function that tail-calls it and a `long` callee
+prints `unsigned int`, where the refusal left it `void` for `voidret` to type
+`long` from its callers' reads.
+Two conditions keep the claim conservative. The narrowest width must be at
+least four bytes, an integer (a `float` beside a `double` narrows only by a
+conversion, which is code after the call) and a single register. And the
+convention must leave the bytes above that width to the caller
+(`caller_extends_returns_from`, which at four bytes and more holds on x86 and
+AArch64, Apple's included). Where the callee extends a narrow
+return into its whole register (RISC-V, LoongArch, MIPS64 and PowerPC64
+sign-extend a 32-bit `int`), the narrow callee already hands back a valid wide
+value, a wide function may tail-jump to it, and the claim is refused as before.
+The narrowest width is no claim on bytes a callee does not write, since every
+callee states at least that much; it can be wider than the source's type when
+the callees compute a truth value in a whole 32-bit register (findutils
+`print_name` tail-jumps to two `bool` functions that write `eax` with `shr
+$31` and `mov $1`, and prints `unsigned int` where `voidret` had read its
+callers' `char`).
+
+A claimed result narrower than its register can lie in a register that also
+carries an argument. On AArch64 a callee stated `unsigned int` returns in `w0`,
+the low half of the `x0` that holds the first argument, and `mov w2,w1; mov
+w1,#1; b flag_of` names `x0` nowhere: the RETURN's read of `w0` is the only
+thing that makes heritage visit the register, and it visits four bytes of it.
+`guardCalls` would register an argument trial for those four bytes at the call,
+left inactive as above, and `fillinMap` would keep it as the argument below the
+two the function loads. The function then printed `unsigned int enabled(unsigned
+int a0,unsigned int a1)` for a pointer it hands on whole, and refused a pointer
+type asserted for `a0` as the wrong size, where the same instructions around an
+`unsigned long` callee, or with the option off, give `unsigned long a0`. So
+when the claim is made, and no call can precede any of the calls that produce
+the claimed result, each of those calls is given a read of the whole register
+and its argument trial together with the RETURN's read (`whole_register`).
+No call may own an argument trial on any part of the range (narrow, or the
+whole register already), no RETURN may hand it back as the function's own
+value, no op of the function may touch the
+register, and the range must be the low part, of any width, of a single
+general-purpose argument register of the function's model (a joined register
+pair is not one). Behind a callee stated `bool` or `unsigned char` the
+forwarded pointer printed one byte wide (`bool has_one(char a0,unsigned int
+a1)`) and refused a pointer type. Heritage refines a register that is read
+whole and in part into the part and the rest, and gives the call an output
+trial for each in address order. Upstream's `whichTrial` returns from inside
+its loop for a one-byte range, after comparing it with the first trial alone,
+so on big-endian AArch64, where the seven-byte rest of `x0` stands before the
+result byte, the result matched no trial and the call lost it (`has(a0,1,a1);
+return v1;`). For a call that was given the whole register, a range that
+lookup misses is matched to the output trial standing on exactly that range
+(`claimed_result_trial`); the upstream lookup itself is unchanged, because
+`kuna_callretpair` builds on what it misses. One byte of a four-byte register
+is the split heritage does not make:
+the call kills the whole of `r0`, the RETURN reads its low byte through a
+SUBPIECE, and once `ActionActiveReturn` has given the call its one-byte output
+`RulePullsubIndirect` has left a COPY of it in the same storage for the RETURN
+to read. Copy propagation never enters a RETURN, and `bool` does not propagate
+across a COPY, so the function would print `char has_one` around a `bool`
+callee. Where such a COPY is the only reader of the result of a call that was
+given the whole register, its readers read the result itself and the COPY goes
+(`return_result_directly`).
+The register then reaches every producer as the function's own input,
+heritage visits it whole in the pass that first sees it, the trial is the one
+the call gets around an 8-byte callee, left inactive as above, and the
+parameter is as wide as its register. Planting the read while heritage guarded
+the call, after the range was already visited, made the next pass revisit the
+register and restart the function. A function with a producing call that
+another call can precede is left exactly as it was, because there the register
+may hold that call's result (`bl get; mov w1,#1; mov w2,#7; b fwd_u` hands on
+get's `unsigned int`) and is where `capture` reads a value forwarded past an
+earlier call (`bl lock; b flag_at` still prints `lock(a0); return
+flag_at((int)a0);`, the cut that `kuna_wholeinputarg` removes only under a
+stated prototype). That holds for the whole function, so the defect remains
+where one path forwards the register to the producing call and another reaches
+its producer through an earlier call (`if (id) return flag_of(b,1,id);
+setk(b, v*2.0); return get();`, and `if (id > 4) return flag_of(b,1,id);
+return twice(get());`): both still print the parameter at the result's width.
+A call that does not produce the result, such as the `setk` of `fadd d0,d0,d0;
+bl setk; b get`, keeps the narrow trial that a callee stated after the first
+heritage is given its argument from, so a pointer forwarded there still prints
+at the result's width (`setk(a0 + a0,a1)` with `unsigned int a1`). A callee
+that states a parameter of that same narrow width (`unsigned mix(unsigned
+seed, ...)`, whose body adds `w0`) owns an argument trial for the range, and
+the forwarded parameter stays four bytes.
+The float registers are left as they were: a `double` handed on in `d0` beside
+a claimed `float` result still prints at the result's width (`float
+fthird(unsigned int a0,double a1)`). The rule has no target gate: it applies
+wherever a return register is also an argument register and a callee states a
+result narrower than it. That is a 32-bit or a `bool` result on AArch64, a
+32-, 16- or 8-bit one on PowerPC64 (r3), and a 16- or 8-bit one on ARM, Thumb
+and PPC32 (`unsigned short flag_s(...)` behind `mov r2,r1; mov r1,#1; b
+flag_s` gave `enabled_s(unsigned short a0,unsigned int a1)` and now gives
+`unsigned int a0`). An AArch64 callee that extends an `unsigned char` or
+`short` result states it at four bytes. The x86-64 and i386 stack conventions
+return in a register that carries no argument, and RISC-V callees state their
+return at the whole register. Pinned by
+`tests/stages/kuna-passthrough-narrowret.xml` on AArch64 and ARM for a result
+of half the register, by `tests/stages/kuna-passthrough-byteret.xml` on
+AArch64 in both byte orders, ARM and PPC32 for one byte, and by
+`tests/cli/forwarded-parameter-keeps-an-eight-byte-register-behind-a-two-byte-result.json`
+on PowerPC64 for one and two bytes of eight. Once a type is asserted for the
+widened parameter, its locked
+input counts as a touch of the return register and the tail-call result is no
+longer claimed, so the function prints `void` and the bare call, as it already
+did around an 8-byte callee.
 
 A callee with **no parameters** states its return the same way: `protoorder`
 records the return value of a function whose list is empty, where it used to
@@ -7659,7 +8969,13 @@ passes the callee's `Funcdata` to `recovered_output`, which asks
 `kuna_returnuncomputed::every_return_computes`: each live RETURN must hand back a
 value produced in every byte and on every path -- no terminal reachable through the
 move-only operations may be an unwritten Varnode at the return register or an
-INDIRECT creation standing for a callee's clobber. The pair repair of §4.9 asks the
+INDIRECT creation standing for a callee's clobber. A slot of the function's own
+frame (below the entry stack pointer) that a call's INDIRECT guards before
+anything wrote it counts as computed (`filled_by_call`): heritage guards a slot
+at a call only where its address may reach the callee, and the callee fills it. Crazyflie's `dwSpiRead32` passes
+`&buf` to `dwSpiRead` and returns `buf`; read as an unwritten slot it stated no
+return, and `dwGetDeviceId` (`movs r2,#0; mov r1,r2; b.w dwSpiRead32`, which
+forwards `r0`) printed `void` in `decompile-all`. The pair repair of §4.9 asks the
 relaxed form of the same question, computed if *any* input of a phi or a `PIECE` is,
 because it is choosing between two halves of a wide return and must keep a genuine
 one; a caller about to adopt the whole value needs the strict form. gnulib's `void
@@ -7745,6 +9061,86 @@ also repeats its callee's recovered type, so the nuttx callers of `getopt`
 compare against `0xffffffff` because `getopt_common` is recovered as returning
 `unsigned int`. No MIPS corpus with DWARF was measured.
 
+For a wrapper exported by the linked ELF dynamic symbol table, with one call
+and one normal RETURN, the final trial can read the declared scalar result of
+an import whose input list and result are both locked. A PLT stub or literal
+import slot must bind an undefined dynamic symbol. MIPS uses the external GOT
+entry's dynamic symbol and the matching executable resolver sequence for a
+lazy stub. Two GOT symbols claiming the same stub preclude this inference.
+PowerPC code stubs carry their decoded relocation slot. When section headers
+are absent, a dynamic hash table bounds the ELF symbol table used to identify
+exports and the bindings of relocated slots. A jump at a known function
+definition in an executable-segment scan belongs to that function. A format call remains variadic after
+the format fixes its argument count. If the import takes arguments, the
+wrapper must forward at least one of its own. An unchanged incoming stack
+slot can feed a register, remain in place or reach the outgoing slot through
+a same-width copy. The bounded walk examines each load at the operation that
+captured its bytes. An unknown store or a control-flow join ends the search.
+Dead returns and recognized no-return halts contribute no normal return.
+Other unresolved exits preclude the inference.
+
+The trial must read the call's own value in its declared register and width.
+An intervening instruction that consumes that register, including a memory
+address calculation, precludes forwarding.
+An injected self-copy preserves it, including the MIPS return-mode switch.
+A join, a post-call conditional or computed branch, an intervening store or
+user operation, a locked wrapper result, or
+an independently active return trial precludes this fallback. A source-void
+wrapper that discards the result can have identical code. Its own declaration
+takes precedence. The inference runs only under `passthrough on`; the default,
+`passthrough bodies`, applies every other rule here without it, and
+`passthrough off` turns them all off. It is the least certain of the passthrough
+rules and so not in the default: over 126 x86-64
+libraries and `-rdynamic` executables it changed 91 of 96,394 functions, and
+of the 72 distinct wrappers checked against DWARF or a public header 50 return
+the import's value while 22 are source `void`, most of them `memcpy` or
+`memset` wrappers whose callers already hold the destination; on the decbench
+corpus it changed 10 functions, 3 right and 7 source `void`.
+
+### (kuna) `vcallthis` — the object an indirect call dispatches on
+
+(kuna) `vcallthis` (default `on`,
+`decompiler/crates/kuna-decomp/src/p4_calls/kuna_vcallthis.rs (receiver)`) gives
+an indirect call the object it dispatches on. A virtual call, or a C ops-table
+call, loads its target from a slot of a table the object's own first word points
+to, and passes the object as the first argument: `mov rax,[rdi]; call
+[rax+0x10]` on x86-64, `ldr x8,[x0]; ldr x8,[x8,#16]; blr x8` on AArch64, and
+the same with a tail `jmp`/`br`. The first argument register is read by the
+table load as well as by the call, so `only_op_use` (`funcdata_varnode.cc`
+`onlyOpUse`) rejects its trial, and a register the function only hands on is
+rejected by the ancestor walk anyway; with no active trial the call takes
+nothing, and `obj->vfn(obj)` printed as `(**(code **)(*a0 + 0x10))()`. Decision
+rule, asked in `check_input_trial_use` before the ancestor walk: at a CALLIND
+whose target is loaded, through copies, additions and pointer arithmetic, from a
+slot of a table that is itself loaded from exactly where the call model's first
+general-purpose argument register points at the call (`kuna_swiftcall.rs
+(dispatches_on)`, the walk `swiftcall` uses for `obj->isa[k](obj)`), that
+register's trial is active, realistic and solid. The register is the first entry
+of the model's general-purpose input list (`kuna_passthrough.rs
+(general_arg_registers)`): rdi under SysV and x0 under AAPCS64, which
+`tests/stages/kuna-vcallthis.xml` and `tests/stages/kuna-vcallthis-a64.xml`
+cover, and by the same rule rcx under Win64 and r0 under AAPCS. The registers
+after it are scored as before: a later argument the caller sets is kept once the
+object is (`xRead(fd,buf,n,off)`), and one the function only hands on is still
+dropped (`xSync`'s flags). Not matched: a call through one load (`s->cb()`), and
+a call whose first register holds something other than the object the table is
+loaded from (`o->vt->a(db)`, sqlite3's `pMod->pModule->xCreate(db,...)`). A
+convention with no register parameter is inert; an x86-32 call that
+`calleereginputs` gave `__thiscall` (above) takes ECX the same way it already
+does. It is its own option rather than a `calleereginputs` value because it
+works on the trial, under any convention that passes arguments in registers,
+where `calleereginputs` assigns a model on x86-32 Windows. It is a judgement: a
+two-level table of callbacks that take no argument, called while the object
+happens to sit in the first argument register (`o->ops->reset()` with `o` in
+rdi), gains an argument the callee does not read, and on PPC64 ELFv1, where an
+indirect call loads its entry from a function descriptor, a one-level `s->cb()`
+whose pointer sits at offset 0 has the same two-load shape. On by default
+because it moves no datatest or stage assertion, and on a stripped -O2 x86-64
+sqlite3 build it changes 18 of 1,585 functions: 17 calls through
+`sqlite3_io_methods` and one (`callFinaliser`) through an `sqlite3_vtab`'s
+`sqlite3_module`, whose methods all take their object first. `option vcallthis
+off` restores upstream's scoring.
+
 ### (kuna) A call through a stub the image binds to its own definition (`kuna_pltlocal.rs`)
 
 A shared library calls its own default-visibility functions through
@@ -7769,7 +9165,11 @@ symbol-bearing dynamic relocation naming a defined `STT_FUNC`, the pair
 (stub, definition) (`decompiler/crates/kuna-analysis/src/loader/kuna_pltlocal.rs
 (bind)`). The join is the relocation's symbol index, never a shared name (two
 versions of one symbol are two definitions), and an `STT_GNU_IFUNC` is skipped
-because its value is the resolver. The pairs reach the engine as
+because its value is the resolver. The PowerPC 32-bit PLT and PIC call stubs
+and the 64-bit ELFv1 stubs carry the slot they load, so they bind the same way;
+an ELFv1 definition in `.opd` is a function descriptor, and the pair names the
+code entry the descriptor holds (a descriptor whose entry cannot be read binds
+nothing). The pairs reach the engine as
 `Architecture::plt_local`. When flow builds the call spec of a direct call
 (`decompiler/crates/kuna-decomp/src/p2_lift/flow.rs (build_call_specs)`), a stub
 in that table whose definition is a known function and which declares no
@@ -8259,9 +9659,181 @@ arguments the source never passed (`sumi(2, x, 2.5 * (y + y + (y - x)))` with
 therefore off by default and in no mode preset, and is meant for code built
 without optimization. With it off, upstream's refusal applies.
 
-### (kuna) `varargsave` — the System V variadic register-save prologue
+### (kuna) `copiedconst` — a constant an import takes in two argument registers
 
-(kuna) `varargsave` (default on, x86-64 System V only,
+(kuna) `copiedconst` (default on for AArch64 and 32-bit ARM, inert elsewhere,
+`decompiler/crates/kuna-decomp/src/p4_calls/kuna_copiedconst.rs (mark)`) keeps
+the later of two argument registers that carry one constant at a call to an
+undeclared import. GCC compiles `ext_fill4(p, 64, 0, 64)` for AArch64 and 32-bit
+ARM at -O1 and above to `mov x3,#64; mov w2,#0; mov x1,x3; bl ext_fill4`: it
+sets the shared value once, in the later register, and copies it down. Walking
+on from x3, `only_op_use` reaches the call's x1 slot through the copy, and
+`check_call_double_use` refuses a value that also feeds an active argument of
+the same call. x1 was scored first and is active, so the x3 trial is inactive
+and, as the last one, dropped: `ext_fill4(v1,0x40,0)`. With the copy the other
+way round, x3 is unscored when x1's value reaches it, and both are kept.
+
+The refusal is right when the later register is scratch, and then the callee
+does not take it. Unoptimized code stages a load through it (`ldr r3,…; mov
+r0,r3; bl f1`). A parallel move breaks a cycle with it (`mov r3,r0; mov r0,r1;
+mov r1,r3` for `f2(y,x)`). Tail duplication copies a join block that took a
+merged value from it into each predecessor, leaving `mov x2,#64; mov x0,x2; bl
+ext2` on one path and a load into x2 on the other for `ext2(c ? *p : 64, 7)`.
+And `-fipa-ra` keeps a value in it across a call whose body the compiler saw,
+for a later call. A constant has no home register to protect, so the first two
+cannot produce it, as long as its own instruction states it: unoptimized code
+stages a literal-pool word the same way (GCC Thumb-1 at -O0 writes `ldr r2,=0x12345;
+ldr r3,=0x12345; movs r1,r2; movs r0,r3; bl ext2`), so a constant kuna folds out
+of memory does not count, and neither does an address two instructions build.
+`-fipa-ra` never applies to an import, since a compiler calls
+it through a stub it cannot see past, and the lazy resolver runs first. Tail
+duplication leaves a sibling call to the same callee that takes the same
+register by a copy from the same register.
+
+Unoptimized code is left alone. GCC at -O0 builds an argument that needs a
+conversion in a scratch register first, even an immediate: glibc declares
+`accept`'s address parameter as the transparent union `__SOCKADDR_ARG`, and GCC
+-O0 compiles `accept(fd, NULL, NULL)` for Thumb to `movs r3,#0; movs r2,#0; mov
+r1,r3`. Clang's -O0 instruction selector, in turn, reuses a constant it already
+set in the block (`mov w1,#7; mov w0,w1` for `ext2(7,7)`), a true double use.
+Nothing in the instructions tells the two apart, so a function
+`kuna_unoptimized::is_unoptimized` judges unoptimized keeps upstream's answer.
+The rule serves AArch64 and 32-bit ARM (`kuna_copiedconst.rs (applies_to)`, read
+when the architecture builds its context). On x86-64 a constant one instruction
+states can be an address unoptimized code stages: GCC -O0 compiles `open("f", h)`
+to `lea rdx,[rip+…]; mov esi,eax; mov rdi,rdx`, and a function it compiles
+without a frame pointer, storing its parameter but never reading it, escapes the
+detector. Every call the rule completed in the generated batches was on AArch64
+or ARM, apart from 11 on x86-64.
+
+The rule must decide the same way on every pass of a function: `loweredswitch`
+withdraws a re-rolled switch when a call prints differently on the pass over
+the switch than on the pass that read the compare tree, so the verdict holds
+across those passes (chapter 03).
+
+So before `fillinMap` the pass activates one trial of a direct CALL whose
+callee is in `Architecture::loader_call_imports` (an ELF image's PLT stubs, and
+a relocatable object's undefined functions at their synthetic addresses) and
+whose input list is still being recovered (no declared prototype, or past the
+fixed parameters of a variadic one such as libc's `ioctl`), when:
+
+* the model's general register entries up to the last active one all hold a
+  trial the positional rules keep (scored and not definitely unused, so an
+  inactive one among them is a slot the list fills anyway), the trial for the
+  next entry was scored inactive but not definitely unused, and no trial outside
+  those entries is active;
+* its value is a constant written in the call's block by a COPY or extension the
+  flow marked `kuna_liftconst` when it lifted the instruction (only while the rule
+  applies, so other targets skip the marking; an output and a
+  single constant input, so a load folded to a constant later, or an `adrp` and
+  `add` pair collapsed into one, is not marked; an address one instruction
+  states, as AArch64 `adr` or an x86-64 `lea` from `rip`, is),
+  read only by the call at that slot and by one copy in the same block (a COPY,
+  or an extension of a low SUBPIECE for a 32-bit `mov w1,w2`) of a part the
+  constant extends, whose output only the call reads, at an active slot. GCC
+  copies a low part only when the wider register holds the same integer: for
+  `ext4(p, 5, (unsigned)e, (unsigned long)e)` where `e == -3` it sets -3 in x3
+  and copies w3 into w2, while the low half of 1 << 32 (`mov x3,#0x100000000;
+  mov w1,w3`) is another value, 0. An op with no call in it whose output is a
+  register or temporary that nothing reads, or only other such ops, does not
+  count: the INDIRECT that guards the register at the call, and the flags a Thumb
+  `movs` computes and the next `movs` overwrites. A write to memory does;
+* nothing reads or writes the copy's register between the constant and the op
+  that writes it. Clang for Thumb-1 compiles `ext3(b, 1, g)` to `movs r3,#1; mov
+  r0,r1; mov r1,r3`: the constant waits in r3 while r1 still holds `b`, a
+  parallel move;
+* and no other call to the same callee takes that copy's register by a copy out
+  of the candidate's register, or reads the candidate's register there once the
+  rules have propagated such a copy.
+
+The value is read while the trials are scored (`kuna_copiedconst::note`, from
+`check_input_trial_use` when `ancestor_op_use` leaves the trial inactive), since
+by the time the input list is finalized the rules have folded the constant into
+both slots and the copy is gone. The trial is flagged there with the register
+the copy writes, and activated in `mark` only while that register's trial is
+still active.
+
+Activating the trial after every trial is scored leaves the positional rules
+unchanged: the list grows by one slot after the run of entries those rules keep,
+and no inactive run is shortened. A loaded value, an address two instructions
+build, a value with another reader, an in-image callee, an indirect call, a
+callee whose declared prototype fixes every argument and a call with an entry
+before the candidate the positional rules drop keep upstream's answer. With the
+option off, upstream's refusal applies.
+
+### (kuna) `importtestedarg` — an argument an undeclared import takes that the caller also tests
+
+(kuna) `importtestedarg` (default off; x86-64 only, inert elsewhere,
+`decompiler/crates/kuna-decomp/src/p4_calls/kuna_importtestedarg.rs (extend_pending)`)
+keeps the arguments of a call to an ELF import with no declared prototype when
+the caller also tests them. gcc -O2 findutils `pred_newer` loads the two
+`tv_sec` fields into `rdi` and `rsi`, compares them, and on the unequal path
+calls `difftime@plt`. `onlyOpUse` refuses both trials, since a `CBRANCH` reads
+the values too, and with nothing active behind them they end the list:
+`difftime()`. For an in-image callee the body answers (*Callee-read argument*,
+`calleearitybody`), but a PLT stub is one jump through the GOT and reads
+nothing, and with no declared prototype nothing else speaks for the import.
+
+The caller's code is the only evidence left, and it does not prove the value
+is passed. A compiler calls an import through a stub it cannot see past, so a
+value it wrote into an argument register is passed or is a leftover whose last
+use came before the call, and a leftover that was only tested looks the same
+as an argument that was also tested. GCC tests a global flag in the first
+argument register, `mov flag(%rip),%edi; test %edi,%edi`, right before `call
+g_io_error_quark@plt` (Ubuntu 22.04 `/usr/bin/gio`) and `call
+BIO_ADDR_new@plt` (`/usr/bin/openssl`), and clang compares a value it loaded
+over its dead pointer register, `mov (%rdi),%rdi`, before `call rand@plt`; all
+three callees take no argument. So the option is off by default. Turned on, at
+a direct `CALL` whose callee is in `Architecture::loader_call_imports`, with no
+locked input and no `...`, whose input list came out empty once every other
+rule settled it, the leading run of general register trials is kept while each
+trial:
+
+* was refused by the scoring although `ancestor_op_use` accepted a value the
+  caller wrote, and is not an earlier call's output left where that call put
+  it (a result the caller moved there counts as written);
+* was made, through copies, extensions, truncations and merges, from values
+  the caller computed or loaded: not its own incoming register, a constant or a
+  register a call left alone (an `INDIRECT`). A copy out of memory, a global or
+  a frame slot a callee filled through a pointer (`DH_get0_pqg(dh,&p,..);
+  if (p) BN_num_bits(p)`), is a load and counts;
+* reaches, from those values forward through comparisons, flag arithmetic,
+  integer arithmetic, extensions, copies and merges, nothing but this call's
+  slot and the condition of at least one branch: no store, load, other call,
+  return or other argument slot, no persistent or address-tied storage, and no
+  call settled earlier was offered it (`Funcdata::kuna_note_offered_args`, filed
+  as each call's inputs are set). The last makes the answer independent of the
+  order calls are settled in: a value loaded into `rdi` that one path passes to
+  one import and another path to another proves neither.
+
+The capture runs while the call's trials are built
+(`kuna_importtestedarg::capture`, beside the callee-read capture), and the
+extension after the other pending extensions and before `passthrough`
+(`coreaction_protos.rs`), only on a list still empty, so no run of inactive
+slots the positional rules count is shortened. Extending a list that already
+has arguments was measured and rejected: over decbench x86-64 O0, O2 and
+O2-noinline it gained 25 arguments and invented 16, as a loop bound GCC left in
+`rdx` (`lea 0x80(%rsp),%rdx` bounding a fill loop) read as a third argument of
+`signal`. Measured against DWARF and header prototypes, the empty-list rule
+restores 56 arguments at 52 calls over that corpus (696 binaries, 207,136
+functions, all GCC 11) and invents none, but over generated clang-12 and
+clang-14 -O2 callers that test more loaded values than they pass it invents
+arguments at 36 to 43 of 132 calls per build (`imp0(v1)` for `long
+imp0(void)`), and on the
+Ubuntu binaries above it invents the arguments shown. Calls to declared imports
+never change.
+
+The rule serves x86-64 only (`kuna_importtestedarg.rs (applies_to)`, read when
+the architecture builds its context): on AArch64 and ARM compilers allocate a
+test-only value from `x0` and `r0` up, where it would invent more. A call
+through a `-fno-plt` GOT slot (`call *elapsed@GOTPCREL(%rip)`) is a `CALLIND`
+and is left alone, as is the caller's own incoming register forwarded untouched
+(`passthrough`'s), a value also stored, returned or passed elsewhere, and a
+register behind a gap. With the option off, upstream's refusal applies.
+
+### (kuna) `varargsave` — the System V and AAPCS64 variadic register-save prologues
+
+(kuna) `varargsave` (default on, x86-64 System V and AArch64 (not Apple's, not Windows) only,
 `decompiler/crates/kuna-decomp/src/p4_calls/kuna_varargsave.rs (fold)`) folds
 the prologue a variadic function that calls `va_start` opens with. The callee
 stores the argument registers a caller may have filled past the named
@@ -8315,6 +9887,187 @@ is not recognised. `protoorder` still declines a variadic recovered prototype
 (`Decline::Variadic`), so callers recover their own arguments to such a
 function. `tests/stages/kuna-varargsave.xml` checks two folded functions, the two refused
 shapes and the option off. Windows x64 and every other target are untouched.
+
+On AArch64 (`kuna_varargsave.rs (fold_aapcs64)`, an `AARCH64:`
+language under no Windows compiler spec, whose image is not Apple's) the
+prologue has no guard. gcc's `va_start` (`aarch64_setup_incoming_varargs`)
+stores the incoming general registers from the first unnamed one to `x7` into
+slots that end at the entry stack pointer (`__gr_top`), `x(k)` at
+`-8*(8-k)`, and, when the prologue has them, the
+vector registers from the first unnamed one to `q7` into 16-byte slots that
+end where the general area, rounded up to 16 bytes, begins (`__vr_top`), `q(j)`
+at `__vr_top - 16*(8-j)`, as one 16-byte store or two 8-byte halves (gcc
+stores halves when it addresses the slot through another register, as jansson's
+`error_set` does): gcc's `report(int tag, const char *fmt, ...)` stores
+`x2`..`x7` at `-0x30`..`-0x8` and `q0`..`q7` at `-0xb0`..`-0x40`. The stores are
+looked for in the entry block and the straight line of blocks after it, and
+both runs must be contiguous and end at `x7` and `q7`. gcc adds an immediate to
+the stack pointer through a temporary it copied the immediate into, so here the
+frame walk also takes a constant through a copy or an extension
+(`copied_constant`). The fold is refused when a load reads a saved slot, or a
+pointer into a saved slot or at either area's top (the entry stack pointer, or
+`__vr_top`) is put to any use but one: storing exactly a top into a frame slot
+outside the areas, the `va_list` field it fills (an inline `va_arg` adds
+`__gr_offs` to `__gr_top` and loads through the sum). A pointer into the middle
+of a saved slot is refused wherever it is stored, because the reload of the
+slot it was spilled to is not followed. A load of such a field is a raw top:
+it may be stored again or returned, and a call that takes it needs the proof
+below, stored or not, so a `va_arg` that reloads `__gr_top` (at `-O0`, or after
+passing `ap` to a call) is refused. A call that takes a `va_list` and another
+frame address may write that address (a `va_copy` done by a helper), so the
+span from that address up to the next save slot or field, and at least 32
+bytes (a tracking rule, not a claim about what the callee writes; it can end
+above the entry stack pointer), counts as fields too, wherever in the object
+the copied `va_list` sits, and a `va_arg` on them is refused. A store that is
+not one of the matched register saves and can overlap a saved slot, whether
+its address is a constant offset or one the frame walk cannot resolve (an
+index added to the stack pointer), refuses the fold, because the printed
+`va_start` builds a new save area that would not take it. A load through an
+address the walk cannot resolve refuses it too, since it may read a saved slot. The
+body must store `__gr_top` into a field, as `va_start` does. Two uses stay
+allowed, because a register still holds the value when the first heritage pass
+lists every argument register as a call's trial input: a top (the value the body
+stored into a field, computed for the call or reloaded from a field) may be the
+input of a call in a general argument register only where that register is
+proven no argument of the call, and a top may be returned. The proof (`leftover_proven`) needs a
+direct call whose callee has an arity-sound recovered prototype with no
+parameter at the register, a body whose entry decode never reads the register
+(nor hands it on to a direct call whose callee, in turn, states that it takes
+none of it), and a first-pass trial for it that the fold then marks inactive,
+since the store of the top that kept it from looking like an argument is gone.
+Anything else is refused and the fold with it: a call through a pointer
+(libtiff's error handlers), a callee whose prototype is only recovered without an arity claim, a
+variadic callee whose register save stores the register, a callee that reads
+it, a body the decode cannot answer for, and any callee decompiled after its
+caller. Folding without the proof would leave a call that may read below the
+top as its argument with its save area deleted from the facts. The fold is also refused when the stack pointer is
+realigned. A `va_list` handed to a callee (`vsink(tag, fmt, ap)`) is not a read
+the body does: the recovered `...` stands for what `va_start` saved, as on
+System V. The five `va_list` fields gcc's `aarch64_expand_builtin_va_start`
+stores (`__stack` at `f`, `__gr_top` at `f+8`, `__vr_top` at `f+16`,
+`__gr_offs` and `__vr_offs` at `f+24` and `f+28`, the last two as two 4-byte
+stores or one 8-byte one) would point the tops at save slots the folded C no
+longer writes, so a `va_list` forwarded to a callee would read garbage when
+the C is recompiled. In each block that stores all five at one frame object
+(a `va_start` may follow an early return, and a function may start several
+lists), `__stack` the entry stack pointer (a positive offset means a named
+argument on the stack, which the recovered prototype does not account for, so
+that block is not matched and the fold is refused), `__gr_top` zero,
+`__vr_top` the value the layout gives, and the offsets the constants the saved
+registers give (`-8*(8-n)`, and `-16*(8-m)`, or zero with no vector save; gcc
+moves each offset into a 32-bit register first, which the matcher sees through),
+and no other operation may read or write any byte of the 32-byte object between
+the first and the last of the five stores (a load or a store at a frame offset
+that overlaps the 32 bytes, a load or a store through an address that is
+neither a frame offset nor a constant, such as `ap+24+index`, and a call there
+all refuse; a load or a store at a frame offset outside the object, or at a
+constant address, does not), since the rewrite moves them all to the `__stack` store, the fold
+destroys the four stores after the first and turns the `__stack` store into a `CALLOTHER` of the built-in `va_start` user-op (`BUILTIN_VA_START`)
+that writes the 32 bytes of the object, so the copy gcc makes to hand the list
+to a callee still reads it. It prints as the statement
+`va_start(*(va_list *)&v1,a1)`: the `va_list` object and the last named
+parameter. The recovered prototype holds the layout's named registers, `x0` to
+`x(n-1)` and `v0` to `v(m-1)`, even where the body never reads one, so a
+recompiling compiler, which counts the prototype's registers, rebuilds the same
+`__gr_offs` and `__vr_offs` and the save area itself; the project header
+includes `<stdarg.h>` for `va_list` only in an export whose printer emitted a
+folded `va_start` initializer (a flag the printer sets, not a search of the C
+text), and no fold happens in an AArch64 export that holds a function named
+like a stdarg macro or type (see the emission chapter). The object and each copy of it are each
+one 32-byte frame variable (`kuna_varargsave.rs (coalesce)`; every 32-byte run of
+copied words is one, so a list copied to two places, or a copy copied again,
+gets one per run), and the type pass
+types the op's output as the symbol already at the object, so a debug-info
+`va_list` needs no cast. The fold is refused when a store of
+`__gr_top` into a field stays outside a matched site (a shape the matcher does
+not know, or two objects matching in one block), since it would point at a save
+slot the fold no longer writes. When it
+matches, the save stores are destroyed, so the unnamed general and vector
+registers are not parameters, and the prototype ends in `...`:
+`int report(int a0,unsigned char *a1,...)` where it printed eight parameters,
+whose callers then failed with too many or too few arguments. Apple's arm64
+ABI passes variadic arguments on the stack, so its images are left alone. The
+fold also keeps the stores, with a warning that names the reason, when the
+prototype is locked without `...` (the printed `va_start` needs a variadic
+function, and a locked input list cannot gain the `...`), and when the function
+or one of its callees is named `va_start`, `va_arg`, `va_end`, `va_copy` or
+`va_list`, which the header the fold needs would turn into a macro or type; both
+are decided before any store is removed.
+AAPCS64 leaves the frame layout open, and clang allocates both save areas as
+ordinary stack objects, which this does not match, so a clang build keeps its
+parameters. A `va_copy`'s destination is a `va_list` field too: a value loaded
+from a field and stored into another frame slot makes that slot a field, so a
+`va_arg` on the copy that reloads its `__gr_top` is refused like one on the
+original.
+
+### (kuna) A Windows x64 argument register spilled to its home slot (`kuna_homespill.rs`)
+
+(kuna) On Windows x64, an `x86:LE:64` language under the `windows` or
+`clangwindows` compiler spec, a function that stores an argument register's
+incoming value into the home slot the convention reserves for that register
+takes that argument. This is always on and inert on every other target
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_homespill.rs (record)`).
+Every Windows x64 call leaves 32 bytes above the return address, one 8-byte
+slot per argument register: `RCX`/`XMM0` at entry `RSP+0x8`, `RDX`/`XMM1` at
+`+0x10`, `R8`/`XMM2` at `+0x18`, `R9`/`XMM3` at `+0x20`. Unoptimized MSVC, gcc
+and clang store each declared parameter there at its declared width (`mov
+byte ptr [rsp+0x20],r9b` for a `char`) and read it back from the slot. The
+slot is in the caller's frame and nothing reads it after the return, so a
+parameter the body never reloads leaves only a dead store, which is gone
+before `ActionInputPrototype` scores the inputs: `int f(int a,int b) { return
+0; }` printed `f(void)` while its callers printed `f(1,2)`. How many
+parameters survived also depended on which reloads stayed live, so a fact
+about another function could take them away: a caller that reloaded its
+home-slotted `char` only to pass it as the fifth of nine arguments printed
+`void` once a `prototype` assertion declared that callee with four.
+
+`record` runs from `ActionHeritage` right after the first heritage pass, when
+the registers are in SSA form and the stack is not: a spill is still the raw
+`STORE` of an incoming register, or of its low piece (`SUBPIECE` at offset 0,
+through copies), to the entry stack pointer plus a constant, which is read back
+through copies and constant additions and subtractions, so `push rbp; mov
+rbp,rsp; mov [rbp+0x10],ecx` reaches `RSP+0x8`. It notes the register and the
+stored width when the constant is that register's own home offset and no other
+store of the function writes any byte of that slot; a slot the function also
+uses for something else says nothing (MSVC /O2 keeps locals in home slots, and
+one such function in a C++ crackme spills `rdx`, which its only caller never
+sets, and then keeps a local in the same slot). `mark` (`kuna_homespill.rs (mark)`), called by `ActionInputPrototype`
+once the input Varnodes are registered as trials, makes the trial covering each
+noted register active, or registers an unreferenced active trial at the stored
+width when none does; `fillin_map` keeps it and the unreferenced-trial path
+gives it a fresh input Varnode. The parameter takes the stored width, so four
+spills of `ecx`, `edx`, `r8d` and `r9b` print `(unsigned int a0,unsigned int
+a1,unsigned int a2,char a3)` where the unreferenced fillers printed eight-byte
+integers. A store of one argument register into another's slot (the CRT's
+`_NLG_Notify` lays a record over the home area), of a value the function
+computed, or of a callee-saved register (MSVC /O2 saves `rbx` and `rsi` in home
+slots) is not noted, the function's model must still accept the storage
+(`possible_input_param`), and a declared prototype for the function itself
+skips the recovery as before. A variadic function's register save is not noted
+either (`kuna_homespill.rs (vararg_save)`). Every compiler stores the whole
+registers that may carry varargs, from the first unnamed argument's slot
+through `R9`'s, and `va_start` takes the address of that first slot; gcc also
+stores them in a variadic function that never calls `va_start`, leaving the
+named parameters' slots unwritten when it optimizes. So when the address of a
+home slot is used other than to load or store through it (`va_start`, or an
+out-parameter pointer into the slot), the run of whole-register spills that
+starts at such a slot and reaches `R9`'s slot is a save of varargs, and when no
+slot's address is taken, so is a run that reaches `R9`'s slot above slots the
+function never writes. A narrower spill, such as zlib's `uncompress` storing
+`r9d` and passing the slot's address as `&sourceLen`, stays a parameter.
+Without this, `int f(const char *fmt,...)` printed four parameters, and gcc's
+`snprintf.constprop.0` filled `r8`, which it never reads, below the `r9`
+vararg. An unoptimized variadic function that never calls `va_start` still
+shows its four registers: its prologue is that of a function declaring them.
+Call sites are untouched, except where a rule
+that reads the callee's recovered parameter list now finds the register in it:
+`protoorder` states the spilled parameter's type to callers, so a constant
+passed in it prints as that type (`__DestructExceptionObject(a0,1)` where the
+low byte of a leftover register was merged in before). `tests/stages/kuna-homespill-win64.xml`
+checks the spills, the refusals, both variadic saves and an asserted callee;
+`decompiler/crates/kuna-cli/tests/homespill_assert.rs` checks that a
+`prototype` assertion repeating the callee's own declaration changes only that
+call on `decompile-all` and in the `decompile-project` header.
 
 ### (kuna) `callbacktype` — the prototype of the slot a callback is passed to
 
@@ -8622,7 +10375,10 @@ caller gave the value. A function with a declared prototype, a `...`, an
 input-locked prototype, or a hidden, indirect-storage, `this` or type-locked
 parameter files no parameters and is never voted on. A later decompile of the
 same function replaces the calls it recorded; its parameters stay those of the
-first decompile (below).
+first decompile (below). The ledger also keeps, per caller, the callees it
+filed calls under (`Ledger::called`), so replacing or forgetting one function's
+calls reads only those callees' lists. Scanning every recorded call instead
+made the recording quadratic in the number of functions.
 
 **Knowing every caller.** The claim is about the whole program, so it is
 checked against the call graph, not against what the decompiles happened to
@@ -8684,7 +10440,7 @@ refusals below that read the pointee's members have nothing to read, so a
 (`--option libctypes glibc`). Two types are the same when they are
 one factory entry or have the same name and shape down the pointer chain; a
 layout comparison alone would equate two records that merely have the same size.
-Under `structheadless closed` a record the callee synthesized from reads past
+Under `structheadless` a record the callee synthesized from reads past
 its start is a candidate too, but only for a type the callers state from
 outside the recovery -- a `char *`, a `char **`, a record a program declares --
 and never for another function's synthesized record, which is one more partial
@@ -8941,6 +10697,27 @@ a statement `calleevote` skips as a no-op into a charged redo, which is how
 openssh -O2 `ssh`'s `load_hostkeys_command` lost its two `char *` parameters to
 the budget in an earlier arm.
 
+A statement that is not of that kind and whose new committed types are all
+pointers to records read only past their start (`structheadless`, chapter
+[05](05-types.md); `CallerTypes::headless_only`) is charged to a third budget,
+`HEADLESS_VOTE_BUDGET_PCT` (2) percent, under the same rules. Those records are
+new candidates the default added; charged to `calleevote`'s 5%, the shorter of
+them were admitted first and the redos a statement without them needed were
+declined: dpkg -O0 lost a `char *` parameter that way. The records also move
+what the other two queues hold -- a statement that was a `long *` is now a
+record, a caller's record member gives a callee a new `char *` -- and with
+budgets carried across rounds a queue that changed shape can leave a later
+round short: openssh -O2 -fno-inline `sftp`'s first round spent the room two
+departed candidates left on two longer functions, and the second had 32 lines
+for the 34 of `hpdelim2`, whose `char **` the batch then lost. So what the third
+budget has left after its own queue goes, shortest first, to the statements the
+other two declined in that round; under `structheadless off` the third budget is
+zero and the batch admits what it always did. Over sixteen binaries (coreutils,
+tar, bash, openssh, dpkg, e2fsck, betaflight at the three levels) the batch
+without that step declined three functions `off` admits and admitted 29 it
+declines; with it, one and 45 (dpkg -O0's `0x23e57`, a statement of pointer
+votes alone in the third round, after the leftover went to earlier rounds).
+
 What it changes in a body is the parameter's spelling and what follows from it.
 An integer use of the value prints its cast (`p[1] = (unsigned long)a0;`,
 `a1 == (void *)*v3`); a field access over a `void *` keeps its byte arithmetic
@@ -9188,6 +10965,36 @@ a1) = sub_805bb84(..)` beside `float sub_805bb84(..)`, which C converts by value
 corpus (27,954 functions, most of them ARM firmware) print
 `*(float *)`.
 
+A caller that refused the statement, or had it withdrawn, but holds the result
+at exactly the type the callee states takes its own type as the token, in every
+output language (`kuna_callrettype.rs (converts_implicitly)`); the listing
+declares the callee's return whether or not this caller took it. In C output so
+does one that assigns the result to a variable as a pointer to an object where
+the callee states `void *`, or as a `void *` where the callee states a pointer
+to an object, because C converts those on assignment. dash -O2-noinline's
+`setpwd` ties its variable to a global, which refuses the vote, and printed
+`v2 = (char *)sub_deb0(a0)` beside `char * sub_deb0(char *a0)`; a caller that
+offsets an allocator's `void *` printed `v1 = (long *)xalloc(0x18)` beside
+`void * xalloc(unsigned long a0)`. Both now print without the cast. The `void *`
+case needs an assignment: a result read in place, `*(long *)xalloc(8)`, keeps
+the cast C needs to dereference it. It is C's alone: Rust and Go convert
+neither way on assignment, so `v1 = xalloc(0x18) as *mut i64` and
+`v1 = (*int64)(unsafe.Pointer(uintptr(xalloc(0x18))))` keep theirs. Nor does it
+reach an arm of a conditional expression `iteregion` prints
+(`kuna_iteregion.rs (is_arm)`): C brings the two arms to one type before the
+assignment, so `v2 = (a0 & 1) ? (void *)mk_str(a0) : (void *)mk_pt(a0)` keeps
+both casts where a `char *` arm beside a `struct_0 *` arm would not compile.
+The caller's variable keeps its type, so nothing it computes changes. A cast
+that spelled another type than the variable's (bash -O0's
+`v8 = (char *)get_variable_value(a0)` into a `long *v8`, beside `long *
+get_variable_value(..)`) is dropped too. Over the decbench corpus (87,514
+functions at -O0, -O2 and -O2-noinline) casts go from 469,295 to 465,343, in
+2,532 functions, none gaining one; the type score is unchanged. Where such a
+cast was the only reason `iteregion` took an arm, because it does not take a
+bare call outside an unoptimized function's recorded conditional value, the
+arm is now the call itself, so 14 assignments in 10 functions print as
+`if`/`else`.
+
 Measured on the 45-binary cast corpus (coreutils fmt/ls/sort/du/cp/tail/wc,
 grep, gzip, diffutils cmp/diff/diff3/sdiff, tar, find at -O0, -O2 and
 -O2-noinline), casts on the 4,815 functions kuna and IDA both emit go from
@@ -9431,6 +11238,326 @@ a floating output entry that a narrow write fills, so the rule changes nothing
 elsewhere. The stage test
 `tests/stages/gh873-zerofillreturn-a64.xml` runs clang and gcc AArch64 code.
 
+### (kuna) A constant word returned in the 64-bit return register (`kuna_wordreturn.rs`)
+
+x86-64 and AArch64 write the low 32 bits of a general register by zeroing the
+rest: `mov $0xffffffff,%eax`, `xor %eax,%eax` and `mov w0,#-1` leave a word in
+`rax` or `x0`. A function that returns a 4-byte value through such writes
+recovers the 8-byte register as its output trial, and upstream narrows the
+RETURN to the word with the return pull of `SubvariableFlow` (chapter
+[03](03-ssa-and-simplification.md)), which starts at an op that makes the
+narrow value: the `INT_ZEXT` of `mov 0x10(%rdi),%eax`, a mask, a `SUBPIECE`.
+A constant leaves none. x86-64 lifts `mov $imm32,%eax` as one COPY of the
+8-byte constant, and the folding rules turn every other way of writing a
+constant word into the same COPY, so a function whose every RETURN hands back a
+constant kept the whole register and typed it by the unknown 8 bytes:
+`int status(..) { .. return -1; .. return 0; .. return 7; }` printed as
+`unsigned long status(..)` with `return 0xffffffff;`, while the same function
+with one computed path was narrowed to the word.
+
+`RuleWordReturn` (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_wordreturn.rs`,
+in the `subvar` rule group, always on) starts the same pull at a RETURN of an
+8-byte general output register of the model, once return recovery is done and
+the output is not locked, when the register's upper half is known zero and
+unconsumed, every value every live RETURN hands back, through COPYs and
+MULTIEQUALs, is a COPY of a constant below 2^32, and one of those constants
+sets bit 31. That constant is what the instructions decide: a 64-bit `-1` is
+`mov $-1,%rax`, so a `0xffffffff` written through the low word is a 32-bit
+value, while `return 0;` and `return 7;` compile to the same `mov $7,%eax` for
+an `int` and a `long`. A function that returns only such small constants keeps
+the register, as before; e2fsprogs' `errcode_t` functions return `0` or a
+positive error number, and trimming them only to have every caller read all
+of `rax` back would decompile each caller twice. A compiler writes a constant
+through the low word, the shorter encoding, unless it is an address, so a
+constant that could be one keeps the register: one at or above 0x1000 that
+the image maps (a non-PIE `mov $global,%eax` is a 32-bit write of an
+address), and one below it only when it starts an embedded file (`blobs`).
+`lea` and `adrp` write the whole register, and below the first page a
+shared object's string can sit where a small integer would, so before heritage
+`seed` reads the instruction of each COPY of a constant from 1 to 0xfff into an
+8-byte return register and marks it (`pcodeop_addlflags::kuna_widecopy`) when
+the assembly names the whole register as its destination (`LEA RAX,[0x3a0]`,
+where `MOV EAX,0x3a0` names `EAX`); `RulePropagateCopy` carries the mark to a
+COPY that takes the marked COPY's constant, as the block duplication of a
+shared return does. It reads the instruction of a COPY or an OR of a constant
+that sets bit 31 the same way: gcc writes an AArch64 `unsigned long`'s
+`0xffffffff` as `mov x0,#0xffffffff` (an ORR from `xzr`) and its `0x80000000`
+as `mov x0,#0x80000000`, where an `int`'s `-1` is `mov w0,#-1`, so a constant
+an instruction writes through `x0` keeps the register. x86-64 and clang's
+AArch64 code write both through the low word. A value any RETURN computes, loads or receives from a call
+leaves the function to upstream's own trims. The pull itself is upstream's: it
+takes every RETURN to the word or none, it checks the dead-code consumption of
+each, and `kuna_zextreturn::zero_extended_word` (chapter
+[05](05-types.md)) keeps the whole register where the callers compute with
+it. In `decompile-all` the function's callers then settle what the binary
+cannot: `long f(..) { .. return 4294967295; }` compiles to the same
+`mov $0xffffffff,%eax`, and a caller adding the result in 64 bits makes
+`voidret` decompile it again with the register kept
+(`Funcdata::kuna_wide_return`). The rule runs only where a
+32-bit write zero-extends (`ArchContext::zext_word_writes`, x86-64 and
+AArch64): MIPS64 and RISC-V sign-extend a 32-bit result, so a zero-extended
+`0xffffffff` built there by `daddiu; dsll32; daddiu` is a 64-bit value. Go
+and Rust keep the register as well: their `int` and `usize` are eight bytes,
+and Rust returns a `None` reference or slice as a constant zero in `rax`.
+
+A callback slot that declares a wider return than the trimmed word
+(`pthread_create`'s `void *(*)(void *)` over a start routine that returns
+`NULL` through `xor %eax,%eax`) needs the bytes above the word zero at every
+RETURN (`callbacktype`); the trim's own record of a zero-extended word
+(`Funcdata::kuna_zext_word`, `OwnFacts::zero_above`) proves it where the walk
+over the instructions stops at an indirect jump.
+
+### (kuna) A float returned in the low lane of `xmm0` (`kuna_floatlane.rs`)
+
+The System V and Windows x64 conventions return a `float` in `xmm0[0:4]` and a
+`double` in `xmm0[0:8]`, and both x86-64 compiler specs have one floating output
+entry, the 8-byte `XMM0_Qa`. Heritage sizes the return trial to the accesses it
+sees: a function that writes `xmm0` wider than a lane anywhere gets the 8-byte
+trial, and one that writes the lanes one by one gets a 4-byte trial for each.
+A scalar single-precision instruction (`cvtsd2ss`, `cvtsi2ss`, `addss`, `movss
+xmm0,xmm1`) writes only the low lane and leaves the bytes above it as they
+were, so the trial took a value the function never returned. clang's `float
+narrow(double *d) { return (float)*d; }` is `movsd xmm0,[rdi]; cvtsd2ss
+xmm0,xmm0`, which leaves the double's high half in `xmm0[4:8]`, and printed as
+`unsigned long narrow(double *a0) { return CONCAT44((int)(..*a0.. >>
+0x20),(float)*a0); }`. gcc's build clears the register first (`pxor
+xmm0,xmm0; cvtsd2ss xmm0,[rdi]`), and the 16-byte zero printed as a `char
+v1[16]` assembled with `SUB1612(0,4)` and returned as `SUB168(..,0)`. Either
+way callers read an integer in `rax` where the binary returns a float. The
+nonzero-bit trim narrows a return only when the high bytes are zero in a value
+at most 8 bytes wide, so neither shape reached it; the same holds for libm
+functions that compute in double and convert last, a `float` reloaded or
+selected on several paths, and a float argument returned untouched on one path.
+
+The rule (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_floatlane.rs
+(narrow_returns)`, always on for an `x86:LE:64` language and inert elsewhere)
+runs in `ActionReturnRecovery` once the trials are fully checked, before the
+output fill-in. It looks at the active 8-byte trial at the floating entry, or,
+when there is none, at an active 4-byte trial at the entry's base beside an
+active 4-byte trial on the lane above it. At every live RETURN it walks each
+path into the returned value (through COPYs, MULTIEQUALs and the SUBPIECE and
+PIECE heritage builds) to the point where the low lane and the 4 bytes above
+it are written apart. Where the two lanes are themselves separate values it
+follows them together: two lane COPYs from one register (a `movaps` copy),
+two MULTIEQUALs of one block input by input, and two slices of one value into
+that value; two lanes a call left are the call's result.
+The 4 bytes above are traced back without leaving their lane position (a
+register byte's position within its 16-byte vector register) to the value
+that holds them, and count as left over only when that value is zero, the
+function's unwritten register input, a call's clobber, a merge of such values,
+or an 8-byte `double` (written by a floating-point op, or read whole by one,
+directly or through a COPY), whose high half they are. A self-cancelling XOR
+(`pxor xmm0,xmm0`, a lane of `xorps xmm0,xmm0`) is a zero written at its
+instruction. Bytes moved from another lane (`unpcklps`, `shufps`, a COPY from
+another lane) and bytes of any other value are not left over: a load or a
+16-byte constant that a `movss` merges a new low lane into may hold the second
+member of a two-float aggregate (clang builds `x + 2.0f * I` as `movaps
+xmm0,[const]; movss xmm0,xmm1`), and an `xorps` may compute it (`conjf(z) +
+1.0f`). Bytes the instruction that wrote the low lane wrote with it (`xorps`,
+`addps`, `cvtpd2ps`) belong to one vector value. A path whose two halves come
+from one value is walked into that value, so a whole `double` (an 8-byte load,
+`addsd`) or a 16-byte value returned whole stops the rule, while a register
+input returned untouched or a call's result is neutral, and so is a low lane a
+call wrote: what a callee hands back says nothing of the type, and a callee
+recovered too narrow (a `double` result read as 4 bytes, under the caller's
+own upper half that the call is taken to preserve) would otherwise pass its
+error on to the caller. The one call result that is a lane is the float a
+callee the run recovered or states returning in exactly the low lane
+returns, read with the bytes above it left undefined by the same call
+(`decompiler/crates/kuna-decomp/src/p4_calls/kuna_floatlane.rs
+(float_result)`, the guard chapter 03 gives such a call): gcc's `float
+pick(double *d, int i) { if (i) return narrow(d); return 0.0f; }` hands on
+what `narrow` returns beside a cleared register, and returns a `float`. The
+trial is narrowed
+when every path is a zero-extension, a zero, neutral, or a lane over left-over
+bytes, and at least one is the last: each RETURN then reads a 4-byte SUBPIECE
+of its value at the entry's base, marked as no write, and the trial shrinks to
+those 4 bytes; with two lane trials, the upper one is retired. The function
+returns a `float` in `xmm0`, and in a `decompile-all` its callers read one.
+A function whose every path only zero-extends a 4-byte lane is left to the
+trim, which already narrows it, and a two-float aggregate a function assembles
+(`unpcklps`, `cvtpd2ps`, `insertps`) keeps its 8 bytes.
+
+A logical operation (`INT_AND`, `INT_OR`, `INT_XOR`, of any width) works lane
+by lane, and the walk reads each lane of it from the operands' bytes at that
+lane (`kuna_floatlane.rs (logical)`). A constant lane -- a constant, a
+copy, slice, join or common merge of one, or the bytes of a read of read-only
+memory (`decompiler/crates/kuna-decomp/src/p3_dataflow/kuna_signmask.rs
+(image_lane)`) -- of zero or all ones clears the lane or leaves the other
+operand's bytes. A sign or magnitude lane (`^ 0x80000000`, `& 0x7fffffff`,
+`| 0x80000000`, `& 0x80000000`) is a float sign operation: x86 negates a
+float, takes its magnitude and copies its sign only with such masks
+(chapter 03). It counts the low lane as written apart. Above the low lane it
+leaves the bytes what they were (a sign flip of left-over bytes is left over)
+and turns a zero into the sign bit alone, which counts as left over beside a
+low lane it signed and as data otherwise, but only in an operation SLEIGH
+splits into lanes (`xorps`, `andps`, `andnps` and the `pd` forms, 4- or
+8-byte ops); a whole 16-byte operation is an integer `pand`, `pxor` or `por`
+(or `orps`), and there the bytes above are data, so a `__m128i` masked with
+`pand` keeps its 8 bytes. So clang's
+`float neg(float *p) { return -*p; }` (`movss`; `xorps` with the sign bit in
+every lane) returns the low lane, and gcc's (the sign bit in the low lane only)
+zero-extends it; a `double`'s mask leaves the low lane alone and stops at the
+high half of an 8-byte load, so `-*d` keeps its 8 bytes. Where both operands
+are values the operation writes the bytes itself: the low lane is computed,
+and the bytes above are left over only where one operand's are undefined -- the
+clobber of a call whose callee states it returns nothing there, or returns at
+most a `float` in the low lane (stated or recovered;
+`kuna_floatlane.rs (clobbered)`), or a merge of such clobbers with zeros -- or
+where both are the function's register inputs
+a mask signed (clang's `copysignf(x, y)`, two `andps` and an `orps`); anything
+else there is data. A callee that may return a `double` leaves its high half,
+so `nextdown(x) = -nextup(-x)` keeps its `double`, and so does a callee only
+recovered as returning nothing: a mingw `-O0` DLL calls `sin` and `cos`
+through thunks to imports nothing declares, which are `void` until their
+callers vote, and reading their clobber as undefined narrowed `fabs(sin(x))`
+and `-cos(x)` to a 4-byte return that dropped the mask. And the bytes above a zero
+extension (`movd xmm0,eax`) are zero. libm's float functions take these
+paths beside an untouched input and an `addss` one: `asinhf`'s `copysignf`
+after a call, `scalbnf`'s `movd` path and `__ynf_finite`'s `orps` of
+`FLT_MAX`. An 8-byte trial there that the walk could not read kept the input
+`xmm0` as the returned value's high half, an integer return and no `float`
+parameter.
+
+Some values are not told apart. A `struct { float x, y; }` or `_Complex float`
+whose second member is the caller's own, untouched (`p.x = x; return p;` is
+`movss xmm0,xmm1`), returns its first member, as the 4-byte trial heritage
+gives such a function already did; so does an `__m128` intrinsic result that
+replaces only the low lane (`_mm_move_ss`, `_mm_add_ss`), which no output
+entry describes whole. clang negates, takes the magnitude of and copies the
+sign of a two-float aggregate or `_Complex float` with the same mask in every
+lane as a `float`, so `-z` of a `_Complex float` argument returns `float` like
+`-x` of a `float` one (and clang's `andps` on an `__m128i` like `fabsf`); gcc's
+builds of those (one lane at a time through the frame, or `pand`) keep their 8
+bytes. The stage tests `tests/stages/kuna-floatlane.xml`
+and `tests/stages/kuna-signmask.xml` run clang and gcc code.
+
+### (kuna) The quotient beside a floating return (`kuna_quotientreturn.rs`)
+
+x86 `div` and `idiv` write the quotient to `eax`/`rax` and the remainder to
+`edx`/`rdx` in one instruction, so `float f(int a, int b) { return a % b; }`
+compiles to `mov eax,edi; cdq; idiv esi; cvtsi2ss xmm0,edx; ret` and leaves a
+quotient nothing reads in `rax`. `ActionReturnRecovery` scores both `rax` and
+`xmm0` as holding a value only the RETURN reads, and with both active the output
+fill-in prefers the general register (`TYPECLASS_GENERAL` sorts before
+`TYPECLASS_FLOAT`). The function printed `unsigned long f(int a0, int a1)` with
+`return (long)a0 / a1 & 0xffffffff;`, the quotient in place of the remainder,
+and dead-code removal dropped the conversion. One such path is enough: a
+callback whose other arm returns `(float)rng() * k` lost that arm as well.
+
+The rule (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_quotientreturn.rs`,
+always on) runs in `ActionReturnRecovery` once the trials are fully checked,
+before the output fill-in. While a trial in the first floating output entry
+(`xmm0`) is active, `drop_quotient` marks inactive each active trial in a
+non-floating entry whose value at every normal RETURN is made only of
+byproducts. A later floating entry alone is no return: with only `xmm1` active,
+the second half of a pair of doubles, retiring the quotient left the function
+`void` with no parameters, so the quotient stays the return there. The value
+is followed through COPYs, zero extensions, truncations to the low bytes, the
+low half of a PIECE that holds all the bytes still wanted, and each input of a
+MULTIEQUAL, and each value reached must be one of:
+
+- the result of an INT_DIV or INT_SDIV whose remainder, the INT_REM or INT_SREM
+  of the same two operands, is among the values the floating trials' values at
+  that RETURN are computed from (a bounded backward slice through any op);
+- one of those values itself: the arm of the callback that converts the integer
+  `rng()` returned in `rax` reads it into the float;
+- the incoming value of the trial's own storage, which the function never wrote
+  on that path (`if (c) return (float)(a % b); return 2.0f;`).
+
+At least one must be a quotient. The float is then the return:
+`float f(int a0, int a1)` with `return (float)(a0 % a1);`, and a 64-bit
+`div rsi; cvtsi2sd xmm0,rdx` returns a `double`. A declared or DWARF output is
+never touched, nor is storage that the run's callers are seen to read after the
+call. A quotient beside a remainder that the float is not computed from stays
+the return: `*out = (float)(a % b); return a / b;` stores the float, so `xmm0`
+is not active, and `g = a % b; return a / b;` writes no `xmm0` at all.
+
+The binary cannot tell everything apart. A function returning the SysV
+aggregate `struct { long q; double r; }` built from `a / b` and `a % b`
+compiles to the same instructions as `return (double)(a % b);`; kuna recovers
+no mixed-class pair without a declared type, and the function decompiled alone
+now returns the `double` member where it returned the `long` one. In
+`decompile-all` a caller that reads `rax` after the call makes `rax` forced
+storage, so the `long` member stays the return there, as before. `void f(int
+a, int b, float *o) { *o = a % b; }` has the same code as the stored-float case
+above and still returns the quotient. MSVC converts an `int` with `movd xmm0,r32; cvtdq2ps
+xmm0,xmm0`, which rebuilds `xmm0` as four 4-byte lanes after a 16-byte write;
+the trial walks follow those lanes (`kuna_laneglue.rs`, below), so the floating
+trial is active there as well and the quotient is retired the same way.
+32-bit x86 returns a float in `ST0`, loaded with `fild` from the stack slot the
+remainder is stored to, and is unchanged: `float f(int a, int b) { return a %
+b; }` built with `gcc -m32 -O2` still prints `return a0 / a1;`. A divide that
+writes one register (AArch64 `sdiv` and `msub`) leaves no quotient beside the
+remainder, so those targets are unchanged too. The stage test
+`tests/stages/gh1883-quotientreturn-x64.xml` covers the shapes above.
+
+### (kuna) A trial under heritage's lane joins (`kuna_laneglue.rs`)
+
+x86-64 returns a `float` or `double` in `xmm0`. The floating output entry of
+both x86-64 compiler specs is `XMM0_Qa`, the register's low eight bytes, and
+heritage guards the 16-byte register at each RETURN with a SUBPIECE of it
+(`guard_returns_overlapping`, chapter 03). SLEIGH lifts a packed instruction
+lane by lane. MSVC converts an `int` to a `float` with `movd xmm0,ecx;
+cvtdq2ps xmm0,xmm0`: `movd` writes all sixteen bytes and `cvtdq2ps` then writes
+each 4-byte lane. Heritage joins each lane write into the 16-byte value with a
+PIECE of the new lane and SUBPIECEs of the previous value, so after the last
+lane the eight bytes the RETURN reads sit under `PIECE(lane3, SUB(xmm0,0)[12])`,
+four joins above the first lane. Upstream's `AncestorRealistic` follows a PIECE
+only into an input no wider than the trial, or into the high input when the
+trial starts exactly at it, and fails the trial otherwise, so the 12-byte low
+piece failed it. `ancestorOpUse` spends one of its `trim_recurse_max` levels on
+each SUBPIECE and each PIECE and ran out before it reached a lane. `xmm0` was
+never scored as returned: `int_to_float_cvtdq2ps` and `quot_and_rem_float` of
+kuna #1883 printed `void f(void) { return; }`, and a function whose other path
+returns a `float` lost the converting path's value.
+
+The rule (`decompiler/crates/kuna-decomp/src/p4_calls/kuna_laneglue.rs`, always
+on) changes the two walks in
+`decompiler/crates/kuna-decomp/src/substrate/funcdata_varnode.rs`. Both now step
+into the input of a PIECE that holds all of the trial's bytes, at their offset in
+that input (`piece_holding`), when upstream's two cases do not apply. Only a
+PIECE wider than eight bytes counts: one no wider is a general register's
+partial write (`setz cl`, `mov al,..` inside `rcx`, `rax`) and keeps upstream's
+verdict and level cost, so an obfuscated, control-flow-flattened function whose
+`eax` holds its dispatcher state at the RET still returns `void`. In
+`ancestor_op_use` that step, and a SUBPIECE on the same storage whose input is a
+PIECE, cost no level (`free_step`): neither moves the trial's bytes. A PIECE
+input on other storage, a PIECE that the walk truncates to its low input (the
+upstream case) and every other op still cost one, and one walk takes at most 64
+free steps. The changes only let a walk go on where it used to stop, so a trial
+they make active has a realistic value that only the RETURN reads: a float that
+is stored (`movss [rdx],xmm0`) or compared (`comiss xmm0,xmm1`) after the
+conversion still fails `onlyOpUse`, and paths that join before the RET are
+walked through the MULTIEQUAL input by input.
+
+The same joins hold the zeros `vzeroall` writes into every vector register as
+8-byte lanes (`avx_manual.sinc`). OpenSSL's hand-written AVX routines (ChaCha20,
+AES-GCM) end with it to wipe the registers, and the walks, now reaching its
+lanes, scored them returned: `double f(..) { ..; return 0.0; }` on a `void`
+routine. `ancestor_op_use` finds no use in a COPY of zero made by an instruction
+that clears the register bank (`clears_bank`: at least 32 COPYs of zero at one
+address, into registers or SLEIGH temporaries, and nothing else there but
+heritage's joins), so such a zero is no return value and no argument. A function that is only `vzeroall;
+ret`, which returned `double` before, is now `void` too.
+
+The 8-byte trial holds the converted lane and lane 1, the conversion of the
+zero `movd` extended into it, which constant folding turns into 0. The
+dead-code trim then narrows the return to the 4-byte lane, as it already did
+for `cvtdq2ps` followed by `addss`: `float f(int a0) { return (float)a0; }`,
+`return (float)(int)(a0 % (a1 + 1U) + a0 / (a1 + 1U));` for
+`quot_and_rem_float`, and, with the quotient rule above, `return (float)(int)(a0
+% (a1 + 1U));` where MSVC converts a remainder this way. `cvtdq2pd` writes two
+8-byte lanes, which upstream already followed. Where lane 1 is not known to be
+zero, the return keeps all eight bytes: `movdqu xmm0,[rcx]; cvtdq2ps xmm0,xmm0`
+now returns `CONCAT44((float)a0[1],(float)*a0)` where it returned nothing, as
+`movups xmm0,[rcx]; mulps xmm0,xmm1` already did, since the low half of a
+`__m128` result, a SysV pair of floats and a `float` above which the function
+left a stray lane have the same code. A Windows `float` whose sign an `xorps`
+with a 16-byte mask flips keeps the mask's second lane the same way, as it does
+without a lane write. The stage test
+`tests/stages/gh1883-laneglue-x64.xml` covers the shapes above.
+
 ### (kuna) The registers a zeroing epilogue clears (`kuna_zerocallregs.rs`)
 
 gcc's `-fzero-call-used-regs` (openssh-portable's hardened builds use `=all`,
@@ -9530,9 +11657,9 @@ the Ghidra front-end all state nothing, and the option then changes nothing.
 
 On such an image the library prototypes that declare a `float` or `double`
 are parked before the first decompile
-(`kuna_armfloatreturn.rs (park_float_library_prototypes)`): the libc rows that
-x86 and AArch64 take at load, and the `<math.h>` table chapter 01 describes, on
-the names the image imports. They are parked before the first function's
+(`kuna_armfloatreturn.rs (park_float_library_prototypes)`): the libc float rows
+and the `<math.h>` table that x86 and AArch64 take at load (chapter 01), on the
+names the image imports. They are parked before the first function's
 `Funcdata` is built, since each `Funcdata` takes its snapshot of the parked
 callee prototypes when it is created: parked any later, the first function
 decompiled (the only one, for `kuna decompile`) reads none of them. A function
@@ -9689,6 +11816,46 @@ unknown call is not an argument. For that arity check a recovered VFP parameter
 reads the recovered list as closed, because a variadic callee receives even its
 fixed floats in `r0`-`r3`.
 
+With `armfloatargs`, a call whose callee nothing in the run answers for is scored
+as its `s` registers are (`kuna_armfloatreturn.rs (opaque_callee)`): an
+indirect call, or a direct one with no stated or declared prototype whose body,
+as far as the entry decode reads it, neither reads the register, writes it first,
+nor only returns without touching it. That is an undefined symbol in a
+relocatable object, an import behind a PLT stub that jumps through its GOT slot,
+a wrapper that branches or calls on to such code with the register unwritten, or
+a body the decode cannot finish, such as one kuna decodes in the wrong
+instruction set. There a double the caller computes, loads, converts or moves
+into a `d` register for the call is an argument, so `sink_d(d * 3.0)` keeps its
+argument and the multiply, and glibc's `ostream::_M_insert<double>` passes its
+double to the virtual `num_put::do_put`. As for `s0` and `r0`, a `d0` the caller
+only forwards from its own entry, an earlier call's result left in the register,
+and a value the caller also reads elsewhere are not; the first two are
+limitations those registers share (`gd(fd())` compiles exactly as `fd(); gd();`
+would). A callee whose decoded body never reads the register still answers for
+itself and receives nothing. A call that does not return, by its prototype,
+the halt flow plants after it, or flow's no-return warning at a tail call,
+takes no double this way: what is left in a `d` register at `__stack_chk_fail`
+is the caller's own value. glibc strtod's `round_and_return` shares one call to
+`__stack_chk_fail` between a path that leaves its entry `d0` and one that leaves
+the result it returns, so `d0` there merges the two. Two values reach such a
+call without being a double argument (`kuna_armfloatreturn.rs
+(opaque_non_argument)`): a piece of two single-precision words, such as glibc's
+`acospif` computing a float into `s0` for `__math_invalidf` while it writes `d0`
+whole elsewhere, and a value that also reaches a RETURN, the caller's pending
+result left in `d0` at a call nothing marks as not returning, such as glibc's
+`drand48` shape around a callee that only spins.
+
+At such a call, a single in the AAPCS-VFP back-fill slot below the doubles that
+holds only what the caller left there is that slot, and no later argument fills
+it (`fspec.rs (drop_held_backfill)`): `sink_fd(f, d * 2.0)` passes `f` in `s0` and
+the double in `d1`, and `s1`, still half of the caller's entry `d0`, is no
+argument. A later VFP register counts against the slot only through a trial
+that is active or used (`fspec.rs (backfill_hole)`). gcc -O0 computes
+`sink_fd(f * 2.0f, d * 2.0)`'s arguments in `s13` and `d7` and copies them into
+`s0` and `d1`, so `s13` and `d7` still hold values at the call. They are no
+arguments, `s1` stays the back-fill slot, and neither the call nor the caller
+gains a float for it.
+
 Declared prototypes and explicit return storage keep precedence throughout.
 This is scalar inference, not aggregate or vector ABI reconstruction: a
 homogeneous float aggregate returned in `d0`-`d3` (`struct { double a, b; }`,
@@ -9740,7 +11907,12 @@ callee-first plan, not once the plan is done: a wrapper is redone as soon as its
 first reader is decompiled, so every later reader reads the wrapper's return
 the first time it is decompiled. A reader decompiled later that reads the
 wrapper wider forces it again at that width, and one that reads another
-register withdraws it: it returns nothing again, as before.
+register withdraws it: it returns nothing again, as before. Settling after
+every function does not walk every callee's claims each time: `due` looks only
+at the callees left unsettled since its last look, those whose claims, recovered
+return, return storage, forced storage or withdrawal changed, and those it last
+forced or withdrew. A callee's verdict reads nothing else, and one that acts
+leaves nothing to do the next time, so every other callee would come out empty.
 
 Callers that read a register pair and callers that read only its least
 significant register agree on that register (`kuna_voidret.rs
@@ -9932,7 +12104,11 @@ function whose redo changed either has every reader decompiled before that redo
 decompiled again (`kuna_voidret.rs (stale_readers)`) when it now states a return
 to `callrettype`, returns a float, or had its float return withdrawn; a callee
 that states nothing has nothing to hand a reader, and only a wrapper still
-waiting on it is redone. Such a reader typed the
+waiting on it is redone. The readers and callers a change can name are listed
+when the redo makes it (`kuna_voidret.rs (Owed)`): a function is filed as one
+only by its own decompile, which comes after, so the list never grows, and each
+settling drops the functions decompiled since and forgets a change with none
+left. Such a reader typed the
 call's result itself, against a callee it saw return nothing, and kept that
 text: cp's callers printed `unsigned long v10 = sub_18a0f(4,a1)` beside `void
 *sub_18a0f(..)`, which is not C, and find's printed `*(unsigned int
@@ -9991,8 +12167,20 @@ tail-calling a complex-double `cboth`, recovered as a 16-byte join, returns
 float holds a float, and a call that writes more of the register than its
 callee returns says nothing (`kuna_voidret.rs (wider_than_return)`): `q0`, read
 whole after a call that returns a `double` in `d0`, is the caller keeping the
-register. Each of these filed a function whose redo printed the same float
-again. On AArch64 glibc libm, 19 such redos, one of them the 1-second
+register. Nor does a read that `calloverlap`'s output guard connects for a
+callee that already returns a value in that slot
+(`Funcdata::kuna_known_float_read`, chapter 03). For an x86-64 ELF import whose
+PLT stub `decompile-all` already gave a return, the stub's float is what its
+callers read in `xmm0`, so SQLite's `ieee754func_to_blob`, which byte-swaps the
+bits of `sqlite3_value_double`'s result, does not turn the stub `void` for
+every other caller. For a callee stated or recovered to return a float there,
+the float came before the read: lua 5.3's `str_pack`, which stores
+`luaL_checknumber`'s `double` into a union and copies its bytes out, does not
+turn `luaL_checknumber` `void` and its callers into
+`(double)luaL_checknumber(L,1)`, and ucrtbase `sinf`, which keeps the `double` of its
+argument-reduction helper `sub_18002b140` in a `zmm0` it keeps whole, does not
+withdraw the helper's `double` either. Each of these filed a function whose
+redo printed the same float again. On AArch64 glibc libm, 19 such redos, one of them the 1-second
 `__kernel_standard`, made `decompile-all` 10 to 17% slower once doubles stopped
 returning `q0` (`kuna_zerofillreturn.rs`).
 
@@ -10201,8 +12389,7 @@ call graph, it settles returns from its decompiled callers and skips this raw
 check. Other batches use the raw evidence just as a single-function run does.
 For example, a selected function can return an indirect call's result because
 an unselected direct caller reads its return register. Float global scanning
-still follows batch size. A run without the Listing (the XML corpora, a raw
-image) has no call to read. A function nothing calls directly, or whose callers
+still follows batch size. A function nothing calls directly, or whose callers
 all ignore the register, stays `void`. Over every function
 of gzip, dash and diff at -O2 (941), 17 change, each from `void` to the value its
 callers use: dash's `ckmalloc`, `ckrealloc` and diff's `xrealloc` return their
@@ -10211,6 +12398,43 @@ return what they tail-call or call, and nine PLT stubs return the import's resul
 (`v1 = (*dat_17e58)(); return v1;` for `lseek`). Each prints the signature
 `decompile-all` prints. Only a function whose callers read it pays for a second
 drive.
+
+On a headerless Thumb image, the partition walk retains unconditional direct
+calls and their decoded continuations without constructing a cross-reference
+model or counting call-like bytes found only by the linear sweep
+(`decompiler/crates/kuna-analysis/src/listing/kuna_callerreads.rs
+(raw_call_returns)`). Predicated calls provide no evidence: execution can reach
+their continuation without calling the function. With `protoorder` on, a
+discovered caller that consumes the whole `r0` word before overwriting it or
+reaching another call can justify a redo, even when only the wrapper is
+selected. When a caller has a declared byte bound, the entire call instruction
+must fit. At every continuation step, the full instruction must be mapped,
+decoded, uniquely owned by that caller, and within the same declared bound.
+A branch can skip over an intervening entry, but its target cannot supply
+evidence if another entry also reaches it. When Thumb IT skips a register
+write, that edge keeps the register state from before the write.
+A `bl` followed by an ordinary `pop {..., pc}` often needs more than that read:
+a raw image does not say whether the unknown callee returns an integer or
+floating-point value in `r0`.
+With `callrettype` on, the redo can temporarily use the proved return storage of
+up to four local direct callees, at most 512 instructions each, without
+recursing or changing their stored prototypes. A candidate is the last direct
+call on a return's block or its single-predecessor chain (at most four blocks).
+It must itself recover a value in the same storage on every ordinary return
+within any caller-declared byte extent. If the isolated drive cannot apply a
+callee-specific directive, it does not use that callee as evidence.
+A computed but untyped full word qualifies without inferring a source type.
+The forced SSA trial still has to reach every reachable ordinary return.
+Incomplete flow supplies no value, including an unresolved indirect jump that
+the flow builder renders as a call and synthetic return. A genuine indirect
+call or an explicitly resolved tail transfer is not such a jump. A killed or
+unassigned register and a locked `void` return supply no value either. Any write
+after the call supplies its own value rather than forwarding the call result.
+Other headerless targets do not file this caller evidence. In the original
+upstream review measurement on 15 Cortex-M firmware images loaded raw with
+`--isa thumb` and every `FUNC` symbol as an `--entry` (17,165 functions), 154
+changed from `void` to a value, DWARF declared a return value for all 154, and
+none changed the other way.
 
 An explicitly freed x87 ST0 is not an inferred return value. Before SSA, a
 must-empty analysis records ordinary returns reached with ST0 empty on every
@@ -10232,6 +12456,29 @@ remain explicit. Empty-return evidence is captured before this rewrite. Injected
 operations and operands outside the complete ten-byte stack-register bank retain
 their original inputs. Implementation:
 `decompiler/crates/kuna-decomp/src/p4_calls/kuna_x87free.rs`.
+
+### An asserted prototype checked against the registers its body reads (`kuna_prototype_inputs.rs`)
+
+On x86-64 System V, an explicit fixed-arity `prototype` for a decompiled
+function also checks the incoming values of RDI, RSI, RDX, RCX, R8 and R9.
+After SSA simplification the assertion compares the parameter storage,
+including hidden result pointers and aggregate pieces, with entry values used
+by memory accesses, control flow, return values, persistent writes or the
+arguments of calls whose prototype is locked. A call result or an INDIRECT
+side effect is a new value, so a register only forwarded to an undeclared
+callee does not count. A control-flow merge carries an entry value only when
+every value it merges is computed from that value: a loop counter decremented
+from RSI is still RSI, but a merge of the entry R8 with a value the body
+computed may be the path a correlated test never takes (gcc sinks a store
+guarded by a flag it set beside R8), so it does not count. Both rules accept a
+missed register rather than reject a correct declaration.
+An uncovered register gives the corresponding directive a nonfatal rejection
+naming the function and register. The declared signature still governs the
+rendering. Variadic declarations permit additional incoming registers.
+Once a prototype resolves to an entry, its signature and explicit calling
+convention apply at that address, including when another local symbol has
+the same spelling. The check lives in
+`decompiler/crates/kuna-console/src/kuna_prototype_inputs.rs`.
 
 ### Qualified register declarations bind to an entry (`kuna_qualifiedstorage.rs`, `kuna_qualifiedcall.rs`)
 
@@ -10284,8 +12531,14 @@ of the very symbol that an import's dynamic symbol version ties to glibc
 or pointer parameters no wider than a pointer, which every MIPS ABI passes in
 its first argument registers. A `free` that takes nothing from another library
 compiles to the same call, so neither the import name, an unversioned symbol,
-another library's version, `GLIBC_PRIVATE`, a debug-info declaration, nor a
-console declaration lifts the void exclusion. A `--define-function` that names
+another library's version, `GLIBC_PRIVATE`, a debug declaration found only
+by name, nor a console declaration lifts the void exclusion. A fixed DWARF
+declaration tied to a live call by its DWARF origin, return PC and linked
+ELF call relocations is the image's own declaration (`PrototypePieces::void_prototype_source` is
+`VoidPrototypeSource::Declaration`, chapter 01), so its void result binds as
+well. While it is the import's prototype, the register-pair return proof
+skips that import's lazy resolver stub
+(`p4_calls/kuna_bejoin/evidence.rs (take)`). A `--define-function` that names
 the import seeds the table's declaration of that name, which binds only when
 the name is the versioned symbol's own. The table describes glibc's current
 headers and the version name is not compared with it. A caller's `prototype`

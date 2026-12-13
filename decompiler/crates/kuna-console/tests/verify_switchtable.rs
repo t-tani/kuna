@@ -441,3 +441,434 @@ fn a_function_called_only_from_a_case_body_has_its_dispatcher_as_caller() {
     }
     assert!(wrong.is_empty(), "case-body callees without their dispatcher:\n{}", wrong.join("\n"));
 }
+
+/// One dispatch of `switchflow_x86_64` (issue #1824) whose base or range check
+/// lies past where the straight step back from the jump stops.
+const FLOW: [Gcc; 5] = [
+    Gcc {
+        shape: "clang: base hoisted above an if/else jmp and a loop head",
+        dispatch: 0x100010,
+        branch: 0x100068,
+        cases: [0x10006a, 0x100074, 0x10007e, 0x100088],
+        callees: [0x100406, 0x100408, 0x10040a, 0x10040c],
+    },
+    Gcc {
+        shape: "MSVC: the first of two switches on one base",
+        dispatch: 0x1000a5,
+        branch: 0x1000c3,
+        cases: [0x1000c5, 0x1000cc, 0x1000d3, 0x1000da],
+        callees: [0x10040e, 0x100410, 0x100412, 0x100414],
+    },
+    Gcc {
+        shape: "MSVC: the second switch, after the first one's case jmps",
+        dispatch: 0x1000a5,
+        branch: 0x1000f6,
+        cases: [0x1000f8, 0x1000ff, 0x100106, 0x10010d],
+        callees: [0x100416, 0x100418, 0x10041a, 0x10041c],
+    },
+    Gcc {
+        shape: "clang: the range check twenty instructions up",
+        dispatch: 0x100115,
+        branch: 0x1001a9,
+        cases: [0x1001ab, 0x1001b2, 0x1001b9, 0x1001c0],
+        callees: [0x10041e, 0x100420, 0x100422, 0x100424],
+    },
+    Gcc {
+        shape: "MSVC: a far jae on the selector the table index was copied from",
+        dispatch: 0x1001c7,
+        branch: 0x10026a,
+        cases: [0x10026c, 0x100271, 0x100276, 0x10027b],
+        callees: [0x100426, 0x100428, 0x10042a, 0x10042c],
+    },
+];
+
+/// Dispatches of `switchflow_x86_64` that must read no table: a far check of
+/// another register, a far check a branch bypasses, a base above a block
+/// boundary under a check of the byte count rather than the index, and a far
+/// check of the register a call then returns in.
+const UNREAD: [(&str, u64, [u64; 4]); 4] = [
+    ("far check of another register", 0x100312, [0x10042e, 0x100430, 0x100432, 0x100434]),
+    ("far check a branch bypasses", 0x1003c2, [0x100436, 0x100438, 0x10043a, 0x10043c]),
+    ("crossed base, check of another value", 0x1003f9, [0x10043e, 0x100440, 0x100442, 0x100444]),
+    ("far check of a register a call overwrites", 0x100560, [0x10056b, 0x10056d, 0x10056f, 0x100571]),
+];
+
+/// Each dispatch reaches exactly its four cases, and each case body's callee
+/// has the dispatching function as its one caller. `far_copy`'s check is
+/// `jae`, so a fifth entry (`shared`'s first case, measured from the same
+/// base) is not one.
+#[test]
+fn a_base_or_range_check_past_a_block_boundary_reaches_exactly_the_cases() {
+    let wrong = exact_cases(&index_of("switchflow_x86_64"), &FLOW);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Where each dispatch in `flows` reaches other than exactly its four cases, or
+/// a case body's callee has another caller than the dispatching function.
+fn exact_cases(idx: &XrefIndex, flows: &[Gcc]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for fx in flows {
+        let mut jumps: Vec<u64> = idx
+            .refs_from_instruction(fx.branch)
+            .iter()
+            .filter(|r| r.kind == XrefKind::Jump)
+            .map(|r| r.to)
+            .collect();
+        jumps.sort_unstable();
+        if jumps != fx.cases {
+            wrong.push(format!("{}: {jumps:#x?}", fx.shape));
+        }
+        for callee in fx.callees {
+            let owners: Vec<Option<u64>> = idx
+                .refs_to(callee)
+                .iter()
+                .filter(|r| matches!(r.kind, XrefKind::Call | XrefKind::Jump))
+                .map(|r| idx.function_containing(r.from))
+                .collect();
+            if owners != [Some(fx.dispatch)] {
+                wrong.push(format!("{}: {callee:#x} reached from {owners:#x?}", fx.shape));
+            }
+        }
+    }
+    wrong
+}
+
+/// A check that bounds another value than the table index, that a branch
+/// enters below, or that a call separates from the index, states no case
+/// count, so no entry is read.
+#[test]
+fn a_check_of_another_value_or_one_a_branch_bypasses_reads_no_table() {
+    assert_unread(&index_of("switchflow_x86_64"), &UNREAD);
+}
+
+/// Each dispatch in `unread` reaches nothing, and nothing calls its callees.
+fn assert_unread(idx: &XrefIndex, unread: &[(&str, u64, [u64; 4])]) {
+    for &(shape, branch, callees) in unread {
+        let jumps: Vec<u64> =
+            idx.refs_from_instruction(branch).iter().filter(|r| r.kind == XrefKind::Jump).map(|r| r.to).collect();
+        assert!(jumps.is_empty(), "{shape}: {jumps:#x?}");
+        for callee in callees {
+            assert!(idx.refs_to(callee).is_empty(), "{shape}: {callee:#x} is reached");
+        }
+    }
+}
+
+/// The dispatches of `switchflow2_x86_64` (issue #1824's follow-up) whose base
+/// the slice reaches only past a block several branches of one run enter, or
+/// whose range check bounds a byte table's index rather than the jump table's.
+const FLOW2: [Gcc; 3] = [
+    Gcc {
+        shape: "MSVC: a byte-index switch after another switch on one base",
+        dispatch: 0x100010,
+        branch: 0x100069,
+        cases: [0x10006b, 0x100072, 0x100079, 0x100080],
+        callees: [0x100263, 0x100265, 0x100267, 0x100269],
+    },
+    Gcc {
+        shape: "MSVC: a dispatch block three branches of an && chain enter",
+        dispatch: 0x100088,
+        branch: 0x1000c1,
+        cases: [0x1000c3, 0x1000ca, 0x1000d1, 0x1000d8],
+        callees: [0x10026b, 0x10026d, 0x10026f, 0x100271],
+    },
+    Gcc {
+        shape: "MSVC: a halfword-index switch, its table indexed by twice the selector",
+        dispatch: 0x10033a,
+        branch: 0x100363,
+        cases: [0x100365, 0x10036a, 0x10036f, 0x100374],
+        callees: [0x10041a, 0x10041c, 0x10041e, 0x100420],
+    },
+];
+
+/// Dispatches of `switchflow2_x86_64` that must read no table: a byte table
+/// that skips a value, a check of another register than the byte table's
+/// index, a run that loads another base between its branches into the
+/// dispatch block, a run another branch enters between them, branches into
+/// the dispatch block from two runs, a byte table indexed at twice its
+/// width, a halfword table indexed at its byte offset, a sign-extended byte
+/// table, and a run that loads another base past the branches the walk has
+/// decoded when it reaches the dispatch.
+const UNREAD2: [(&str, u64, [u64; 4]); 9] = [
+    ("byte table that skips a value", 0x100116, [0x100273, 0x100275, 0x100277, 0x100279]),
+    ("check of another register than the byte table's index", 0x100157, [0x10027b, 0x10027d, 0x10027f, 0x100281]),
+    ("run that loads another base", 0x1001a3, [0x100283, 0x100285, 0x100287, 0x100289]),
+    ("run another branch enters", 0x1001f6, [0x10028b, 0x10028d, 0x10028f, 0x100291]),
+    ("branches from two runs", 0x10024c, [0x100293, 0x100295, 0x100297, 0x100299]),
+    ("byte table indexed at twice its width", 0x1003a4, [0x100422, 0x100424, 0x100426, 0x100428]),
+    ("halfword table indexed at its byte offset", 0x1003d9, [0x10042a, 0x10042c, 0x10042e, 0x100430]),
+    ("sign-extended byte table", 0x10040e, [0x100432, 0x100434, 0x100436, 0x100438]),
+    ("run that loads another base past the decoded branches", 0x100509, [0x100516, 0x100518, 0x10051a, 0x10051c]),
+];
+
+/// A byte-index table counts the values its byte table takes under the
+/// check, so the jump table followed by another one measured from the same
+/// base reads four entries and not ten; and an `&&` chain's three branches
+/// into the dispatch block lead back to the one base above the loop.
+#[test]
+fn a_byte_index_table_or_a_block_one_run_enters_reaches_exactly_the_cases() {
+    let wrong = exact_cases(&index_of("switchflow2_x86_64"), &FLOW2);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A byte table that skips a value, a check of another register, branches
+/// into the dispatch block that do not all leave one run with one base, or a
+/// byte or halfword table read at another scale than its width or
+/// sign-extended, read no table.
+#[test]
+fn a_sparse_byte_table_or_branches_with_different_bases_read_no_table() {
+    assert_unread(&index_of("switchflow2_x86_64"), &UNREAD2);
+}
+
+/// The dispatches of `switchflow3_x86_64` (issue #1824's second follow-up)
+/// whose range check compares against a register that holds one constant on
+/// every decoded path into it, once with `ja` and once with `jae`.
+const FLOW3: [Gcc; 2] = [
+    Gcc {
+        shape: "MSVC: a range check against a register the loop head is entered with",
+        dispatch: 0x100010,
+        branch: 0x100036,
+        cases: [0x100038, 0x100042, 0x10004b, 0x100057],
+        callees: [0x10029d, 0x10029f, 0x1002a1, 0x1002a3],
+    },
+    Gcc {
+        shape: "MSVC: a jae against a register, which sends the register's value away",
+        dispatch: 0x1003a4,
+        branch: 0x1003ca,
+        cases: [0x1003cc, 0x1003d8, 0x1003e1, 0x1003ed],
+        callees: [0x100406, 0x100408, 0x10040a, 0x10040c],
+    },
+];
+
+/// The code `held_jae`'s fifth word names, which its `jae` keeps out of the
+/// table, and the function only it calls.
+const PAST_JAE: (u64, u64) = (0x100400, 0x10040e);
+
+/// Dispatches of `switchflow3_x86_64` that must read no table: three indexes
+/// built from comparisons with no range check, whose table a `default` the
+/// compiler was told is unreachable sizes by the case labels rather than by
+/// the values the index takes; a bound register the loop's latch overwrites, a
+/// check of two registers neither of which is the index, a loop head two
+/// branches enter, a bound register set from an argument, an index that adds
+/// a loaded byte, and an index a branch enters halfway through its computation.
+const UNREAD3: [(&str, u64, [u64; 4]); 9] = [
+    ("index from a cmov and a setae", 0x100091, [0x1002a5, 0x1002a7, 0x1002a9, 0x1002ab]),
+    ("index from a seta, an sbb and a seta", 0x1000ca, [0x1002ad, 0x1002af, 0x1002b1, 0x1002b3]),
+    ("index from a lea of twice a setae and two cmovs", 0x10010b, [0x1002b5, 0x1002b7, 0x1002bb, 0x1002bd]),
+    ("bound register the latch overwrites", 0x10014c, [0x1002bf, 0x1002c1, 0x1002c3, 0x1002c5]),
+    ("check of two registers neither of which is the index", 0x100197, [0x1002c7, 0x1002c9, 0x1002cb, 0x1002cd]),
+    ("loop head two branches enter", 0x1001dd, [0x1002cf, 0x1002d1, 0x1002d3, 0x1002d5]),
+    ("bound register set from an argument", 0x100226, [0x1002d7, 0x1002d9, 0x1002db, 0x1002dd]),
+    ("index that adds a loaded byte", 0x100263, [0x1002df, 0x1002e1, 0x1002e3, 0x1002e5]),
+    ("index a branch enters halfway", 0x100293, [0x1002e7, 0x1002e9, 0x1002eb, 0x1002ed]),
+];
+
+/// A register bound proven constant on every decoded path reads exactly the
+/// cases although another table follows, and a `jae` against it admits one
+/// case fewer than a `ja`.
+#[test]
+fn a_register_bound_reaches_exactly_the_cases() {
+    let idx = index_of("switchflow3_x86_64");
+    let wrong = exact_cases(&idx, &FLOW3);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    let (past, callee) = PAST_JAE;
+    assert!(idx.refs_to(past).is_empty(), "the word past the table at {past:#x} is filed");
+    assert!(idx.refs_to(callee).is_empty(), "{callee:#x} is reached");
+}
+
+/// A bound register that is not one constant on every decoded path, a check
+/// of another value, or an index with no range check, reads no table.
+#[test]
+fn a_register_bound_that_varies_or_an_index_with_no_range_check_reads_no_table() {
+    assert_unread(&index_of("switchflow3_x86_64"), &UNREAD3);
+}
+
+/// The dispatches of `switchcount_x86_64`, whose tables sit back to back:
+/// absolute tables the jump names in its operand behind `ja`, behind no range
+/// check and behind `jae`, a relative table behind `jae`, and an absolute
+/// table a loop dispatches through at its head and again at its latch.
+const COUNT: [Gcc; 6] = [
+    Gcc {
+        shape: "absolute table behind cmp $3; ja",
+        dispatch: 0x100020,
+        branch: 0x100027,
+        cases: [0x10002e, 0x100034, 0x10003a, 0x100040],
+        callees: [0x1000d0, 0x1000e0, 0x1000f0, 0x100100],
+    },
+    Gcc {
+        shape: "absolute table with no range check, before the next function's",
+        dispatch: 0x100049,
+        branch: 0x10004b,
+        cases: [0x100052, 0x100058, 0x10005e, 0x100064],
+        callees: [0x100110, 0x100120, 0x100130, 0x100140],
+    },
+    Gcc {
+        shape: "absolute table behind cmp $4; jae",
+        dispatch: 0x10006a,
+        branch: 0x100071,
+        cases: [0x100078, 0x10007e, 0x100084, 0x10008a],
+        callees: [0x100150, 0x100160, 0x100170, 0x100180],
+    },
+    Gcc {
+        shape: "relative table behind cmp $4; jae",
+        dispatch: 0x100093,
+        branch: 0x1000a8,
+        cases: [0x1000aa, 0x1000b0, 0x1000b6, 0x1000bc],
+        callees: [0x100190, 0x1001a0, 0x1001b0, 0x1001c0],
+    },
+    Gcc {
+        shape: "absolute table behind cmp $3; ja, at a loop's head",
+        dispatch: 0x1001eb,
+        branch: 0x1001f2,
+        cases: [0x1001f9, 0x100205, 0x100211, 0x10021a],
+        callees: [0x100240, 0x100250, 0x100260, 0x100270],
+    },
+    Gcc {
+        shape: "the same table at the loop's latch, one case entering it through and $1",
+        dispatch: 0x1001eb,
+        branch: 0x10022a,
+        cases: [0x1001f9, 0x100205, 0x100211, 0x10021a],
+        callees: [0x100240, 0x100250, 0x100260, 0x100270],
+    },
+];
+
+/// The routines the word after each `jae` table names, which its check keeps
+/// out of the table.
+const PAST_COUNT: [u64; 2] = [0x1001d0, 0x1001e0];
+
+/// Each table ends where its range check says, `jae` admitting one case fewer
+/// than `ja`, or with none at the next function's table: read to the first
+/// word that is not code, the first one ran on through all three tables after
+/// it. A mask one case body ends with does not bound the latch's dispatch.
+#[test]
+fn a_table_ends_where_its_range_check_or_the_next_table_says() {
+    let idx = index_of("switchcount_x86_64");
+    let wrong = exact_cases(&idx, &COUNT);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    for past in PAST_COUNT {
+        assert!(idx.refs_to(past).is_empty(), "the word past the table naming {past:#x} is filed");
+    }
+}
+
+/// The dispatches of `switchflow4_x86_64` (issue #1824's `bound_in_register`
+/// and `loop_ifelse_switch` from gcc 11, clang 14, clang 21 and clang-cl): a
+/// range check above a check of another argument, the same with the base set
+/// ahead of the loop a jmp enters, and a base set ahead of a loop whose head
+/// holds the check, once with calls in the loop.
+const FLOW4: [Gcc; 4] = [
+    Gcc {
+        shape: "gcc 11: a range check above a check of another argument",
+        dispatch: 0x100000,
+        branch: 0x10001e,
+        cases: [0x100020, 0x100025, 0x10002a, 0x10002f],
+        callees: [0x100255, 0x100257, 0x100259, 0x10025b],
+    },
+    Gcc {
+        shape: "clang 21, clang-cl: the checks and the base on the way into the loop",
+        dispatch: 0x10003d,
+        branch: 0x100068,
+        cases: [0x10006a, 0x100076, 0x10007f, 0x10008b],
+        callees: [0x10025d, 0x10025f, 0x100261, 0x100263],
+    },
+    Gcc {
+        shape: "clang 14: the base set ahead of the loop whose head holds the check",
+        dispatch: 0x10009e,
+        branch: 0x1000be,
+        cases: [0x1000c0, 0x1000cc, 0x1000d8, 0x1000e4],
+        callees: [0x100265, 0x100267, 0x100269, 0x10026b],
+    },
+    Gcc {
+        shape: "clang-cl: the base in a callee-saved register across the loop's calls",
+        dispatch: 0x1000f1,
+        branch: 0x10012f,
+        cases: [0x100141, 0x100148, 0x10014f, 0x100156],
+        callees: [0x10026d, 0x10026f, 0x100271, 0x100273],
+    },
+];
+
+/// Dispatches of `switchflow4_x86_64` that must read no table: a second check
+/// of a value computed from the index (only two of the four values the first
+/// admits reach the two-entry table), a second check of memory, a base the
+/// latch sets to another table, a base in a register a call on the latch does
+/// not preserve, and a check that admits six values above a four-entry table
+/// (an unreachable `default`) followed by another function's table or by the
+/// same function's next one.
+const UNREAD4: [(&str, u64, [u64; 4]); 6] = [
+    ("second check of a value computed from the index", 0x100181, [0x100279, 0x10027b, 0x100279, 0x10027b]),
+    ("second check of memory", 0x1001ad, [0x10027d, 0x10027f, 0x100281, 0x100283]),
+    ("base the latch sets to another table", 0x1001f4, [0x100285, 0x100287, 0x100289, 0x10028b]),
+    ("base a call on the latch may change", 0x100235, [0x10028d, 0x10028f, 0x100291, 0x100293]),
+    ("check wider than a table another function's follows", 0x100349, [0x1003b8, 0x1003ba, 0x1003bc, 0x1003be]),
+    ("check wider than a table the function's next follows", 0x10038e, [0x1003c4, 0x1003c6, 0x1003c8, 0x1003ca]),
+];
+
+/// A range check on a path in from the function's entry whose other checks
+/// test other arguments, and a table base that holds one constant on every
+/// decoded path into the loop, read exactly the cases although another table
+/// follows each.
+#[test]
+fn a_check_or_a_base_on_the_way_into_a_loop_reaches_exactly_the_cases() {
+    let wrong = exact_cases(&index_of("switchflow4_x86_64"), &FLOW4);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A second check of a value the index or memory may bound, a base that is
+/// not one constant on every decoded path, or a check whose count would run
+/// the table into another function's code or the function's next table,
+/// reads no table.
+#[test]
+fn a_check_of_a_derived_value_or_a_base_that_varies_reads_no_table() {
+    assert_unread(&index_of("switchflow4_x86_64"), &UNREAD4);
+}
+
+/// Dispatches appended to `switchflow4_x86_64`: `cmp $4,%dl; jb` into the
+/// dispatch, the error path falling through ahead of it, admits four cases
+/// although the read waits for the walk to drain (twice, each followed by the
+/// next function's table); and a loop's head reads its table through the
+/// check on the way in.
+const FLOW4B: [Gcc; 3] = [
+    Gcc {
+        shape: "clang 14: cmp $4,%dl; jb into the dispatch, the next function's table after it",
+        dispatch: 0x10048e,
+        branch: 0x1004b6,
+        cases: [0x1004b8, 0x1004bf, 0x1004c6, 0x1004cd],
+        callees: [0x1005cc, 0x1005ce, 0x1005d0, 0x1005d2],
+    },
+    Gcc {
+        shape: "clang 14: the same, a word naming code after it",
+        dispatch: 0x1004d4,
+        branch: 0x1004fc,
+        cases: [0x1004fe, 0x100505, 0x10050c, 0x100513],
+        callees: [0x1005d4, 0x1005d6, 0x1005d8, 0x1005da],
+    },
+    Gcc {
+        shape: "clang 14: a loop's head, read through the check on the way in",
+        dispatch: 0x10051a,
+        branch: 0x10054b,
+        cases: [0x10054d, 0x100561, 0x100570, 0x100588],
+        callees: [0x1005dc, 0x1005de, 0x1005e0, 0x1005e2],
+    },
+];
+
+/// A check that admits six values above a four-entry table followed by a
+/// second switch's, whose base is set ahead of a loop and kept across its
+/// call so no fold of the function reaches it: the code names its address.
+const UNREAD4B: [(&str, u64, [u64; 4]); 1] =
+    [("check wider than a table only a named address ends", 0x100430, [0x1005b8, 0x1005ba, 0x1005bc, 0x1005be])];
+
+/// `loop_mask`'s latch, which every case body enters and the last falls into
+/// from an `and $1`: a mask on one path into the dispatch bounds nothing.
+const MASK_LATCH: u64 = 0x1005ab;
+
+/// A `jb` into the dispatch counts exactly the values below its constant, a
+/// table read through a check on the way in ends where the code names another
+/// object, and a mask on one of the paths into a dispatch states no count.
+#[test]
+fn a_jb_check_a_named_follower_and_a_latch_mask_bound_exactly() {
+    let idx = index_of("switchflow4_x86_64");
+    let wrong = exact_cases(&idx, &FLOW4B);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_unread(&idx, &UNREAD4B);
+    let latch: Vec<u64> =
+        idx.refs_from_instruction(MASK_LATCH).iter().filter(|r| r.kind == XrefKind::Jump).map(|r| r.to).collect();
+    assert!(latch.is_empty(), "the latch read its table through a mask on one path: {latch:#x?}");
+}

@@ -234,6 +234,13 @@ const MAX_BACK: u8 = 2;
 
 /// The verdict for `key` in the `option bejoin` mode in force.
 fn take(arch: &Architecture, cache: &mut WideCache, model: &Rc<ProtoModel>, pair: &WidePair, key: Entry) -> bool {
+    // Consult the current declaration before the image-wide evidence cache:
+    // a prototype override in the same session can change this answer.
+    if !arch.loader_mips_imports.is_empty() && arch.manage().get_space(key.0).is_some_and(|space|
+        crate::kuna_gotimportproto::declares_void_at(arch, &Address::new(Rc::clone(space), key.1)))
+    {
+        return false;
+    }
     if arch.be_join == super::BeJoinMode::Callers {
         by_callers(arch, cache, model, pair, key)
     } else {
@@ -647,7 +654,7 @@ pub fn proven(data: &Funcdata, entry: &Address) -> bool {
 /// value twice a register's width in `pair` (see the module header)?
 fn proves_wide(arch: &Architecture, model: &Rc<ProtoModel>, pair: &WidePair, entry: &Address) -> Local {
     let (Some(hi_key), Some(lo_key)) = (WidePair::key(&pair.hi), WidePair::key(&pair.lo)) else { return Local::No };
-    if entry.get_space().is_none_or(|s| s.get_type() != spacetype::IPTR_PROCESSOR) {
+    if entry.get_space().is_none_or(|s| s.get_type() != spacetype::IPTR_PROCESSOR) || arch.kuna_is_import_slot(entry) {
         return Local::No;
     }
     let sp = arch.manage().get_stack_space().and_then(|s| s.get_spacebase(0).ok()).and_then(|b| {

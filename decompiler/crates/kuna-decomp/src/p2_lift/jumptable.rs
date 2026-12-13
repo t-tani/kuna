@@ -1761,7 +1761,7 @@ pub(crate) fn circlerange_pull_back(
 
     if usenzmask {
         let mut nzrange = CircleRange::new_empty();
-        let nz = fd.vbank().get(res).unwrap().get_nz_mask();
+        let nz = JumpBasic::switch_nz_mask(fd, res);
         let sz = fd.vbank().get(res).unwrap().get_size();
         if !nzrange.set_nz_mask(nz, sz) {
             return Some(res);
@@ -1819,7 +1819,7 @@ impl JumpBasic {
     /// Get the step/stride associated with the Varnode
     /// (C++ `JumpBasic::getStride`, `jumptable.cc:450`).
     pub fn get_stride(fd: &Funcdata, vn: VarnodeId) -> int4 {
-        let mut mask = fd.vbank().get(vn).unwrap().get_nz_mask();
+        let mut mask = Self::switch_nz_mask(fd, vn);
         if (mask & 0x3f) == 0 {
             // Limit the maximum stride we can return
             return 32;
@@ -1830,6 +1830,37 @@ impl JumpBasic {
             stride <<= 1;
         }
         stride
+    }
+
+    /// (kuna) The non-zero mask of `vn` as a switch value: all ones for an
+    /// `x ^ x` not yet folded to zero ([`Self::is_self_xor`]), whose mask is its
+    /// operand's, such as the stack address an x86 `xor eax,eax` clears, and
+    /// says nothing of the values the switch variable steps through.
+    pub(crate) fn switch_nz_mask(fd: &Funcdata, vn: VarnodeId) -> uintb {
+        let v = fd.vbank().get(vn).unwrap();
+        if Self::is_self_xor(fd, vn) {
+            kuna_base::address::calc_mask(v.get_size())
+        } else {
+            v.get_nz_mask()
+        }
+    }
+
+    /// (kuna) Is `vn` an `x ^ x` not yet folded to zero, through copies?
+    fn is_self_xor(fd: &Funcdata, mut vn: VarnodeId) -> bool {
+        for _ in 0..8 {
+            let Some(op) = fd.vbank().get(vn).and_then(|v| v.get_def()).and_then(|d| fd.obank().get(d)) else {
+                return false;
+            };
+            match op.code() {
+                OpCode::CPUI_INT_XOR => return op.get_in(0).is_some() && op.get_in(0) == op.get_in(1),
+                OpCode::CPUI_COPY | OpCode::CPUI_INT_ZEXT => match op.get_in(0) {
+                    Some(src) => vn = src,
+                    None => return false,
+                },
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// Get maximum value associated with the given Varnode
@@ -2607,6 +2638,7 @@ impl JumpBasicModel {
                 exact.set_start_vn(selector_vn);
                 exact.set_start_op(start_op);
                 self.jrange = Some(Box::new(exact));
+                self.end_table_at_selector_map(fd, selector_vn);
                 return;
             }
         }
@@ -2654,16 +2686,28 @@ impl JumpBasicModel {
     /// (kuna) End the table at the selector value whose row would be read
     /// from the selector's own map: the map's bytes are selector values, not
     /// rows, so the table cannot continue through them. Used when the map's
-    /// values could not be proven, which leaves the selector its whole range.
+    /// values could not be proven, which leaves the selector its whole range,
+    /// and after a proof, whose index range may come from the index's width
+    /// alone and read the bytes after a shorter map as map values. When no
+    /// guard bounds the map's index, the map runs up from its base
+    /// ([`crate::p2_lift::kuna_bytemaprows`]), and a row past the base ends
+    /// the table only when it lands outside the function's own code and its
+    /// bytes are all selector values below its own.
     fn end_table_at_selector_map(&mut self, fd: &Funcdata, selector_vn: VarnodeId) {
-        let Some((space, first, last)) = self.selector_map_extent(fd, selector_vn) else {
-            return;
+        let (space, first, last, exact) = match self.selector_map_extent(fd, selector_vn) {
+            Some((space, first, last)) => (space, first, last, true),
+            None => match crate::p2_lift::kuna_bytemaprows::map_base(fd, selector_vn) {
+                Some((space, base)) => (space, base, uintb::MAX, false),
+                None => return,
+            },
         };
         let mut values = self.jrange().clone_box();
         let (Some(start_op), Some(start_vn)) = (values.get_start_op(), values.get_start_varnode()) else {
             return;
         };
+        let own = |raw: &uintb| crate::p2_lift::kuna_bytemaprows::own_code(fd, *raw);
         let mut kept: int4 = 0;
+        let mut entered = false;
         let mut more = values.initialize_for_reading();
         while more {
             let mut emul = EmulateFunction::new(fd);
@@ -2671,16 +2715,28 @@ impl JumpBasicModel {
                 emul.seed_varnode_value(seed_vn, seed_val);
             }
             emul.set_load_collect(true);
-            let emulated = emul.emulate_path(values.get_value(), &self.path_meld, start_op, start_vn);
+            let value = values.get_value();
+            let emulated = emul.emulate_path(value, &self.path_meld, start_op, start_vn);
             let loads = emul.take_loadpoints().unwrap_or_default();
-            let in_map = loads.iter().any(|row| {
+            let reads_map = |row: &&LoadTable| {
                 let start = row.addr.get_offset();
                 let size = (row.size.max(1) as uintb).saturating_mul(row.num.max(1) as uintb);
                 row.addr.get_space().is_some_and(|s| s.get_index() == space.get_index())
                     && start <= last
                     && start.saturating_add(size - 1) >= first
-            });
-            if in_map {
+            };
+            let in_map = loads.iter().any(|row| reads_map(&row));
+            if entered && !in_map {
+                return;
+            }
+            let map_row = || {
+                !emulated.as_ref().is_ok_and(own)
+                    && loads
+                        .iter()
+                        .filter(reads_map)
+                        .all(|row| crate::p2_lift::kuna_bytemaprows::map_bytes(fd, row, value))
+            };
+            if in_map && (exact || kept == 0 || map_row()) {
                 if kept > 0 {
                     self.jrange_range_mut().truncate(kept);
                 }
@@ -2689,6 +2745,7 @@ impl JumpBasicModel {
             if emulated.is_err() {
                 return;
             }
+            entered |= in_map;
             kept += 1;
             more = values.next().unwrap_or(false);
         }
@@ -5743,6 +5800,9 @@ pub struct JumpTable {
     /// The out-edge corresponding to the \e default switch destination (-1 =
     /// undefined) (C++ `defaultBlock`).
     default_block: int4,
+    /// Number of CBRANCH guards the recovered model recorded on the switch
+    /// index (kuna; 0 when no range guard bounds the table).
+    kuna_guard_count: int4,
     /// Block out-edge corresponding to last entry in the address table.
     last_block: int4,
     /// Number of times recovery attempted on \b this table (C++ `recoverCount`).
@@ -5819,6 +5879,7 @@ impl JumpTable {
             indirect: None,
             switch_var_consume: !0u64,
             default_block: -1,
+            kuna_guard_count: 0,
             last_block: -1,
             recover_count: 0,
             display_format: 0,
@@ -5867,6 +5928,7 @@ impl JumpTable {
             indirect: None,
             switch_var_consume: !0u64,
             default_block: -1,
+            kuna_guard_count: 0,
             last_block: op2.last_block,
             recover_count: op2.recover_count,
             display_format: op2.display_format,
@@ -6143,6 +6205,12 @@ impl JumpTable {
     /// (C++ `getDefaultBlock`).
     pub fn get_default_block(&self) -> int4 {
         self.default_block
+    }
+
+    /// (kuna) The number of CBRANCH guards the recovered model recorded on the
+    /// switch index; 0 when the table is not bounded by a range guard.
+    pub fn kuna_guard_count(&self) -> int4 {
+        self.kuna_guard_count
     }
 
     /// Get the address of the BRANCHIND for the switch (C++ `getOpAddress`).
@@ -6623,6 +6691,7 @@ impl JumpTable {
         // Stash the basic model's path-meld for model 2's piggyback.
         let basic_path = jbasic.get_path_meld().clone();
         if basic_ok {
+            self.kuna_guard_count = jbasic.selectguards.len() as int4;
             self.jmodel = Some(Box::new(jbasic));
             return Ok(());
         }
@@ -6640,6 +6709,7 @@ impl JumpTable {
             return Ok(());
         }
         if m2_ok {
+            self.kuna_guard_count = jbasic2.selectguards.len() as int4;
             self.jmodel = Some(Box::new(jbasic2));
             return Ok(());
         }

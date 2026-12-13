@@ -50,7 +50,7 @@ use kuna_num::opcodes::{OpCode, OpcodeEncoder};
 use kuna_num::pcoderaw::{VarnodeData, ELEM_SPACEID};
 use kuna_sleigh::translate::{PcodeEmit, Translate, ATTRIB_CODE, ELEM_OP};
 
-use kuna_console::engine::{bootstrap_from_object, ConsoleProgram};
+use kuna_console::engine::{Bootstrap, ConsoleProgram};
 use kuna_decomp::comment::ELEM_COMMENTDB;
 use kuna_decomp::decompile_drive::print_c;
 use kuna_decomp::dtype::{type_metatype, Datatype, DatatypeKind, ELEM_TYPEREF};
@@ -145,6 +145,8 @@ pub struct SimOracle {
     /// the program lookup, letting a test change a "Java-side" symbol answer
     /// between decompiles to prove cache clearing.
     pub label_overrides: BTreeMap<u64, String>,
+    /// Packed getDataType answers supplied by the simulated Ghidra type manager.
+    pub type_overrides: BTreeMap<String, Vec<u8>>,
     /// Committed global data symbols keyed by start VMA: `(name, byte size)`.
     /// The `<mapsym><symbol>` answer source.
     pub data_symbols: BTreeMap<u64, (String, i64)>,
@@ -154,6 +156,9 @@ pub struct SimOracle {
     pub callee_pieces: BTreeMap<u64, PrototypePieces>,
     /// Entry offsets whose localdb includes Java's AUTO hidden-return parameter.
     pub hidden_return_overrides: BTreeSet<u64>,
+    /// Entry offsets the "Java side" marks no-return on top of the program's
+    /// own (a user's Edit Function: No Return).
+    pub noreturn_overrides: BTreeSet<u64>,
     /// Entry offsets whose prototype uses custom variable storage.
     pub custom_storage_overrides: BTreeSet<u64>,
     /// Entry offsets whose parameter records should carry address storage.
@@ -184,6 +189,15 @@ pub struct SimOracle {
     /// The compiler spec registerProgram sends (Ghidra picks it per image:
     /// `x86-64-win.cspec` for a PE).
     pub cspec: String,
+    /// The processor spec registerProgram sends (`x86.pspec` for an x86-32
+    /// image).
+    pub pspec: String,
+    /// The extrapop Java sends in a function's `<prototype>`, keyed by entry
+    /// offset: the purge Ghidra's analysis read off the function's `ret n` plus
+    /// the model's stack shift (`FunctionPrototype.grabFromFunction`). A
+    /// function with no declared pieces is served with the unlocked prototype
+    /// of a `SourceType.DEFAULT` signature.
+    pub extrapop_overrides: BTreeMap<u64, i64>,
     /// String data the "Java side" has defined, keyed by start VMA:
     /// `(label, character size, byte length)`, answered as Ghidra's string
     /// analyzer leaves it (a read-only, type-locked character array).
@@ -248,10 +262,23 @@ impl SimOracle {
         let root = repo_root();
         let spec_roots = vec![root.join("specs").to_str().unwrap().to_string()];
         let bin = binary.to_str().expect("UTF-8 fixture path").to_string();
-        let mut prog = bootstrap_from_object(&bin, "", &spec_roots)
+        let size = std::fs::metadata(&bin).expect("fixture size").len();
+        let (_, overrides) = kuna_decomp::modes::resolve_overrides_for_size(None, size)
+            .expect("auto mode resolves");
+        let mut load = kuna_decomp::kuna_loadoptions::LoadOptions::from_env();
+        for &(name, value) in &overrides {
+            match name {
+                "macho-arm64e" => load.macho_arm64e = value == "on",
+                "ppc32picimports" => {
+                    load.ppc32picimports = kuna_decomp::kuna_ppc32picimports::Mode::parse(value)
+                        .expect("PPC32 preset value");
+                }
+                _ => {}
+            }
+        }
+        let mut prog = Bootstrap::new(spec_roots.as_slice()).options(&load).object(&bin)
             .expect("bootstrap fixture with built processor specs");
-        let size = std::fs::metadata(&bin).map(|m| m.len()).unwrap_or(0);
-        apply_cli_default_options(&mut prog, size);
+        apply_cli_default_options(&mut prog, &overrides);
         prog.commit_pending_analysis()
             .expect("read symbols (analysis commit) must succeed");
 
@@ -304,9 +331,11 @@ impl SimOracle {
             register_names,
             log: QueryLog::default(),
             label_overrides: BTreeMap::new(),
+            type_overrides: BTreeMap::new(),
             data_symbols,
             callee_pieces,
             hidden_return_overrides: BTreeSet::new(),
+            noreturn_overrides: BTreeSet::new(),
             custom_storage_overrides: BTreeSet::new(),
             parameter_address_overrides: BTreeSet::new(),
             custom_return_address_overrides: BTreeSet::new(),
@@ -317,6 +346,8 @@ impl SimOracle {
             local_var_overrides: BTreeMap::new(),
             inject_fault: None,
             cspec: "x86-64-gcc.cspec".to_string(),
+            pspec: "x86-64.pspec".to_string(),
+            extrapop_overrides: BTreeMap::new(),
             string_symbols: BTreeMap::new(),
             namespaces: BTreeMap::new(),
             call_fixup_overrides: BTreeMap::new(),
@@ -523,7 +554,8 @@ impl SimOracle {
                 .prog
                 .arch()
                 .symboltab
-                .function_is_no_return_across_scopes(&addr);
+                .function_is_no_return_across_scopes(&addr)
+                || self.noreturn_overrides.contains(&offset);
             let pieces = self.callee_pieces.get(&offset).cloned();
             let scope = self.namespace_id(&addr);
             return resp_string(&self.function_doc(&addr, &name, noreturn, pieces.as_ref(), 1, scope));
@@ -558,7 +590,8 @@ impl SimOracle {
             .prog
             .arch()
             .symboltab
-            .function_is_no_return_across_scopes(&addr);
+            .function_is_no_return_across_scopes(&addr)
+            || self.noreturn_overrides.contains(&offset);
         let pieces = self.callee_pieces.get(&offset).cloned();
         let scope = self.namespace_id(&addr);
         resp_string(&self.function_doc(&addr, &name, noreturn, pieces.as_ref(), 2, scope))
@@ -675,7 +708,8 @@ impl SimOracle {
                 .get(&entry.get_offset())
                 .map(|v| v.as_slice())
                 .unwrap_or(&[]);
-            if pieces.is_some() || !locals.is_empty() {
+            let extrapop = self.extrapop_overrides.get(&entry.get_offset()).copied();
+            if pieces.is_some() || !locals.is_empty() || extrapop.is_some() {
                 self.encode_localdb(&mut e, entry.get_offset(), name, pieces, locals);
             }
             let inject = self.call_fixup_overrides.get(&entry.get_offset()).map(String::as_str);
@@ -683,6 +717,8 @@ impl SimOracle {
                 self.encode_prototype(&mut e, entry.get_offset(), p, inject);
             } else if let Some(fixup) = inject {
                 self.encode_fixup_prototype(&mut e, fixup);
+            } else if let Some(extrapop) = extrapop {
+                Self::encode_default_prototype(&mut e, extrapop);
             }
             e.close_element(&ELEM_FUNCTION);
             // The mapping SymbolEntry: <addr size/> + empty <rangelist/>.
@@ -859,6 +895,22 @@ impl SimOracle {
         e.close_element(&ELEM_PROTOTYPE);
     }
 
+    /// The prototype Java sends for a `SourceType.DEFAULT` signature (calling
+    /// convention `unknown`, no parameters, nothing locked) once analysis has
+    /// recorded the function's purge.
+    fn encode_default_prototype(e: &mut PackedEncode, extrapop: i64) {
+        e.open_element(&ELEM_PROTOTYPE);
+        e.write_signed_integer(&ATTRIB_EXTRAPOP, extrapop);
+        e.write_string(&ATTRIB_MODEL, b"unknown");
+        e.open_element(&ELEM_RETURNSYM);
+        e.open_element(&kuna_base::address::ELEM_ADDR);
+        e.close_element(&kuna_base::address::ELEM_ADDR);
+        e.open_element(&ELEM_VOID);
+        e.close_element(&ELEM_VOID);
+        e.close_element(&ELEM_RETURNSYM);
+        e.close_element(&ELEM_PROTOTYPE);
+    }
+
     fn encode_inject(e: &mut PackedEncode, fixup: &str) {
         e.open_element(&kuna_decomp::pcodeinject::ELEM_INJECT);
         e.write_string(&kuna_base::marshal::ATTRIB_CONTENT, fixup.as_bytes());
@@ -873,7 +925,10 @@ impl SimOracle {
         inject: Option<&str>,
     ) {
         e.open_element(&ELEM_PROTOTYPE);
-        e.write_string(&ATTRIB_EXTRAPOP, b"unknown");
+        match self.extrapop_overrides.get(&entry) {
+            Some(&extrapop) => e.write_signed_integer(&ATTRIB_EXTRAPOP, extrapop),
+            None => e.write_string(&ATTRIB_EXTRAPOP, b"unknown"),
+        }
         e.write_string(&ATTRIB_MODEL, b"default");
         if self.custom_storage_overrides.contains(&entry) {
             e.write_bool(&kuna_decomp::remote_provider::ATTRIB_CUSTOM, true);
@@ -1086,6 +1141,9 @@ impl SimOracle {
             String::from_utf8_lossy(&dec.read_string_id(&ATTRIB_NAME).expect("type name"))
                 .into_owned();
         let _id = dec.read_signed_integer_id(&ATTRIB_ID).unwrap_or(0);
+        if let Some(document) = self.type_overrides.get(&name) {
+            return resp_string(document);
+        }
         let found = self
             .prog
             .arch()
@@ -1441,14 +1499,10 @@ pub fn generate_tspec(manager: &AddrSpaceManager, big_endian: bool, unique_base:
     .into_bytes()
 }
 
-/// Apply the options `kuna decompile` would inject for this binary size:
-/// `listing on` plus the `auto`-resolved mode preset (aggressive under
-/// 500 KiB) — the CLI-default ground truth the differential pins against.
-pub fn apply_cli_default_options(prog: &mut ConsoleProgram, size_bytes: u64) {
-    let (_, overrides) = kuna_decomp::modes::resolve_overrides_for_size(None, size_bytes)
-        .expect("auto mode resolves");
-    let mut options: Vec<(&str, &str)> = vec![("listing", "on")];
-    options.extend(overrides);
+/// Apply the CLI options that take effect between loading and reading symbols.
+fn apply_cli_default_options(prog: &mut ConsoleProgram, overrides: &[(&'static str, &'static str)]) {
+    let options = std::iter::once(("listing", "on"))
+        .chain(kuna_decomp::modes::loaded_program_overrides(overrides));
     for (name, value) in options {
         if KUNA_OPTION_NAMES.contains(&name) {
             prog.arch_mut()
@@ -1469,32 +1523,15 @@ pub fn apply_cli_default_options(prog: &mut ConsoleProgram, size_bytes: u64) {
 /// Decompile `name`@`addr` through the in-process CLI path — the SAME shared
 /// per-function step the whole-binary surfaces run (`decompile_step::
 /// decompile_one`, DIV-66), seeded exactly as `kuna_console::project` seeds it:
-/// the DWARF stack-local re-seed plus the analysis's `call error(nonzero,…)`
-/// CALL_RETURN flow prunes (project.rs builds the same list from
-/// `arch.error_noreturn_callsites`; empty unless Listing + `noreturn_error`
-/// found such sites).  Then `print_c`.  This is the differential ground truth.
+/// the DWARF stack locals and the flow facts on the architecture.
 pub fn decompile_cli(prog: &mut ConsoleProgram, name: &str, addr: &Address) -> String {
     let mapped = prog.dwarf_locals_for(addr.get_offset());
-    let flow_ovr: Vec<(Address, u32)> = match addr.get_space() {
-        Some(space) if !prog.arch().error_noreturn_callsites.is_empty() => prog
-            .arch()
-            .error_noreturn_callsites
-            .iter()
-            .map(|&off| {
-                (
-                    Address::new(Rc::clone(space), off),
-                    kuna_decomp::overrides::flow_type::CALL_RETURN,
-                )
-            })
-            .collect(),
-        _ => Vec::new(),
-    };
     let fd = kuna_console::decompile_step::decompile_one(
         prog.arch_mut(),
         name,
         addr.clone(),
         0,
-        &kuna_console::decompile_step::DecompileSeed::plain(&mapped, &flow_ovr),
+        &kuna_console::decompile_step::DecompileSeed::plain(&mapped, &[]),
         &[],
     )
     .result

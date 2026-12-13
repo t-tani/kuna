@@ -14,7 +14,7 @@ use kuna_decomp::kuna_structsynth::shard::FunctionRecord;
 use super::TargetSpec;
 
 const SPEC_MAGIC: &[u8; 12] = b"KUNAJOBSPEC3";
-pub(super) const RESULT_MAGIC: &[u8; 12] = b"KUNAJOBRES13";
+pub(super) const RESULT_MAGIC: &[u8; 12] = b"KUNAJOBRES17";
 
 /// Result-stream frame kinds.  The envelope is what lets a truncated tail be
 /// dropped rather than guessed.
@@ -397,6 +397,12 @@ pub(crate) fn encode_result(r: &FuncResult) -> Vec<u8> {
     put_warnings(&mut body, &r.warnings);
     put_u32(&mut body, r.call_declarations.len() as u32);
     for declaration in &r.call_declarations { put_str(&mut body, declaration); }
+    put_u32(&mut body, r.registers.len() as u32);
+    for register in &r.registers {
+        put_str(&mut body, &register.name);
+        put_u32(&mut body, register.size);
+        put_str(&mut body, &register.declaration);
+    }
     put_u32(&mut body, r.callwide_prototypes.len() as u32);
     for contract in &r.callwide_prototypes {
         put_str(&mut body, &contract.name);
@@ -405,6 +411,10 @@ pub(crate) fn encode_result(r: &FuncResult) -> Vec<u8> {
         put_u32(&mut body, contract.inputs.len() as u32);
         for signed in &contract.inputs { body.push(u8::from(*signed)); }
         body.push(u8::from(contract.definition));
+    }
+    body.push(u8::from(r.stdarg));
+    if let Some(facts) = &r.android_calls {
+        serde_json::to_writer(&mut body, facts).expect("Android call facts serialize into a Vec");
     }
     body
 }
@@ -590,6 +600,14 @@ pub(crate) fn decode_result(body: &[u8]) -> Option<FuncResult> {
     let mut call_declarations = r.sized(count);
     for _ in 0..count { call_declarations.push(r.string()?); }
     let count = r.u32()? as usize;
+    let mut registers = r.sized(count);
+    for _ in 0..count {
+        let name = r.string()?;
+        let size = r.u32()?;
+        let declaration = r.string()?;
+        registers.push(kuna_decomp::kuna_unitregisters::RegisterDecl { name, size, declaration });
+    }
+    let count = r.u32()? as usize;
     if count > 16_384 { return None; }
     let mut callwide_prototypes = r.sized(count);
     for _ in 0..count {
@@ -607,8 +625,14 @@ pub(crate) fn decode_result(body: &[u8]) -> Option<FuncResult> {
             name, entry, signed, inputs: words, definition,
         });
     }
-    if r.pos != body.len() { return None; }
+    let stdarg = match r.u8()? { 0 => false, 1 => true, _ => return None };
+    let android_calls = if r.pos == body.len() {
+        None
+    } else {
+        Some(Box::new(serde_json::from_slice(&body[r.pos..]).ok()?))
+    };
     Some(FuncResult {
+        android_calls,
         name,
         address,
         byte_address,
@@ -618,6 +642,7 @@ pub(crate) fn decode_result(body: &[u8]) -> Option<FuncResult> {
         proto,
         emitted_c_name,
         call_declarations,
+        registers,
         callwide_prototypes,
         variables,
         stack_objects,
@@ -631,6 +656,7 @@ pub(crate) fn decode_result(body: &[u8]) -> Option<FuncResult> {
         ranges,
         synth,
         pointerargs,
+        stdarg,
         warnings,
         detail: None,
     })
@@ -658,6 +684,7 @@ fn put_pointerargs(out: &mut Vec<u8>, record: Option<&kuna_decomp::kuna_pointera
                 out.push(1);
                 put_storage(out, &parameter.storage);
                 put_str(out, &parameter.spelling);
+                out.push(kind_byte(parameter.kind));
             }
         }
     }
@@ -670,6 +697,51 @@ fn put_pointerargs(out: &mut Vec<u8>, record: Option<&kuna_decomp::kuna_pointera
         put_u64(out, call.position.line as u64);
         put_u64(out, call.position.column as u64);
         put_str(out, &call.expression);
+        out.push(match call.site {
+            kuna_decomp::kuna_pointerargs::Site::AddressOf => 0,
+            kuna_decomp::kuna_pointerargs::Site::Value(kind) => 1 + kind_byte(kind),
+            kuna_decomp::kuna_pointerargs::Site::ByteAddressOf => 0x80,
+            kuna_decomp::kuna_pointerargs::Site::AddressNoCasts => 0x81,
+        });
+    }
+    put_u32(out, record.names.len() as u32);
+    for name in &record.names {
+        put_str(out, &name.text);
+        put_u64(out, name.position.line as u64);
+        put_u64(out, name.position.column as u64);
+        match name.storage {
+            Some(address) => {
+                out.push(1);
+                put_u64(out, address);
+            }
+            None => out.push(0),
+        }
+        match &name.declaration {
+            Some(declaration) => {
+                out.push(1);
+                put_str(out, declaration);
+            }
+            None => out.push(0),
+        }
+    }
+}
+
+fn kind_byte(kind: kuna_decomp::kuna_pointerargs::Kind) -> u8 {
+    use kuna_decomp::kuna_pointerargs::Kind;
+    match kind {
+        Kind::BytePointer => 0,
+        Kind::Pointer => 1,
+        Kind::Integer => 2,
+    }
+}
+
+fn byte_kind(byte: u8) -> Option<kuna_decomp::kuna_pointerargs::Kind> {
+    use kuna_decomp::kuna_pointerargs::Kind;
+    match byte {
+        0 => Some(Kind::BytePointer),
+        1 => Some(Kind::Pointer),
+        2 => Some(Kind::Integer),
+        _ => None,
     }
 }
 
@@ -709,7 +781,7 @@ fn read_storage(r: &mut Reader<'_>) -> Option<kuna_decomp::kuna_pointerargs::Sto
 }
 
 fn read_pointerargs(r: &mut Reader<'_>) -> Option<Option<kuna_decomp::kuna_pointerargs::Record>> {
-    use kuna_decomp::kuna_pointerargs::{Call, Parameter, Position, Record};
+    use kuna_decomp::kuna_pointerargs::{Call, Name, Parameter, Position, Record, Site};
     match r.u8()? { 0 => return Some(None), 1 => {}, _ => return None }
     let entry = read_entry(r)?;
     let n = r.u32()? as usize;
@@ -717,7 +789,11 @@ fn read_pointerargs(r: &mut Reader<'_>) -> Option<Option<kuna_decomp::kuna_point
     for _ in 0..n {
         parameters.push(match r.u8()? {
             0 => None,
-            1 => Some(Parameter { storage: read_storage(r)?, spelling: r.string()? }),
+            1 => Some(Parameter {
+                storage: read_storage(r)?,
+                spelling: r.string()?,
+                kind: byte_kind(r.u8()?)?,
+            }),
             _ => return None,
         });
     }
@@ -729,7 +805,31 @@ fn read_pointerargs(r: &mut Reader<'_>) -> Option<Option<kuna_decomp::kuna_point
             storage: read_storage(r)?, actual: r.string()?,
             position: Position { line: r.u64()?.try_into().ok()?, column: r.u64()?.try_into().ok()? },
             expression: r.string()?,
+            site: match r.u8()? {
+                0 => Site::AddressOf,
+                0x80 => Site::ByteAddressOf,
+                0x81 => Site::AddressNoCasts,
+                byte => Site::Value(byte_kind(byte.checked_sub(1)?)?),
+            },
         });
     }
-    Some(Some(Record { entry, parameters, calls }))
+    let n = r.u32()? as usize;
+    let mut names = r.sized(n);
+    for _ in 0..n {
+        names.push(Name {
+            text: r.string()?,
+            position: Position { line: r.u64()?.try_into().ok()?, column: r.u64()?.try_into().ok()? },
+            storage: match r.u8()? {
+                0 => None,
+                1 => Some(r.u64()?),
+                _ => return None,
+            },
+            declaration: match r.u8()? {
+                0 => None,
+                1 => Some(r.string()?),
+                _ => return None,
+            },
+        });
+    }
+    Some(Some(Record { entry, parameters, calls, names }))
 }

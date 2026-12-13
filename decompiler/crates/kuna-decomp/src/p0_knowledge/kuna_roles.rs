@@ -86,8 +86,21 @@ pub struct Role {
     pub swift_enum_case: bool,
     /// `kuna_calleefilledarg::is_selector_stub`: `objc_msgSend$<sel>`.
     pub objc_selector_stub: bool,
-    /// `kuna_varargformat`: the name contains `scanf`.
+    /// `kuna_varargformat`, `kuna_varargstale`, `kuna_vfpstackvararg`: the name
+    /// contains `scanf`.
     pub scanf_like: bool,
+    /// `kuna_varargstale`: the name contains `printf`.
+    pub printf_like: bool,
+    /// `kuna_looptest::is_locator_name`: a C library thread-local locator
+    /// (`__errno_location`, `__ctype_b_loc`, ...).
+    pub libc_locator: bool,
+    /// `kuna_stdiomacro::slow_path`: glibc's stdio slow path a `putc_unlocked`
+    /// (`__overflow`) or `getc_unlocked` (`__uflow`) fast path calls.
+    pub stdio_slow_path: Option<crate::kuna_stdiomacro::Kind>,
+    /// `kuna_varargsave::is_stdarg_name`: a name `<stdarg.h>` defines
+    /// (`va_start`, `va_list`, ...); read for the function itself, its callees
+    /// and, through the table's rows, the whole program (`kuna_stdarg_clash`).
+    pub stdarg_name: bool,
     /// `kuna_callbacktype::entry_for`: the index of the callback slot table row
     /// (`qsort`, `signal`, `pthread_create`, ...); read by `callbacktype` and
     /// `calltargettype`.
@@ -138,6 +151,10 @@ impl Role {
             swift_enum_case: crate::kuna_switchextent::is_enum_case_name(name),
             objc_selector_stub: crate::kuna_calleefilledarg::is_selector_stub(name),
             scanf_like: name.contains("scanf"),
+            printf_like: name.contains("printf"),
+            libc_locator: crate::kuna_looptest::is_locator_name(name),
+            stdio_slow_path: crate::kuna_stdiomacro::slow_path(name),
+            stdarg_name: crate::kuna_varargsave::is_stdarg_name(name),
             callback_entry: crate::kuna_callbacktype::entry_index(name),
             length_call: crate::kuna_arraysize::length_call(name),
             sized_call: crate::kuna_stackstruct::sized_call(name),

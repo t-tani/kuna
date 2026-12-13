@@ -111,7 +111,7 @@ fn the_dispatch_read_sees_the_slot_the_seed_and_the_table() {
     let ops: Vec<String> = cap.ops().iter().map(|op| format!("{:?}", op.opcode)).collect();
     let branch = cap.ops().iter().find(|op| op.opcode == OpCode::CPUI_BRANCHIND).and_then(|op| op.ins.first().cloned()).expect("branchind");
     let preserved: Vec<(u64, u64)> = Vec::new();
-    let reach = Reach { max_entries: 1024, preserved: &preserved, settled: false, named: None, next_table: None, gp: Some(&tables.gp), entry: Some(DISPATCH) };
+    let reach = Reach { max_entries: 1024, preserved: &preserved, settled: false, named: None, next_table: None, gp: Some(&tables.gp), entry: Some(DISPATCH), entered: None, drained: false, within: None };
     let read = register_targets(translate, &code_space, data_space.as_ref(), &decoded, JR, &branch, &pool, &exec, &reach);
     assert_eq!((read.cases.len(), read.stated, read.gap), (7, Some(7), None), "ops {ops:?}, read {read:?}");
 }

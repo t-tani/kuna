@@ -83,7 +83,7 @@ impl Entities {
 
 /// The types a recovered prototype holds.
 fn proto_types(p: &ProtoTypes) -> Vec<&TypeDef> {
-    p.inputs.iter().map(|(_, t)| t).chain(p.output.as_ref().map(|(_, t)| t)).collect()
+    p.inputs.iter().chain(&p.output).chain(&p.priors).map(|(_, t)| t).collect()
 }
 
 /// The types a symbol-table park holds.
@@ -156,7 +156,7 @@ pub fn canonical(h: &HintState) -> Canonical {
         )*};
     }
     maps!(read, readers, forced, returns, storage, ops, float_refused, float_sources, bits_callers, params, used, handed, words, wide);
-    sets!(withdrawn, float_bits, own_float, bits_withdrawn, unset, displacing, wide_due);
+    sets!(withdrawn, float_bits, own_float, bits_withdrawn, unset, displacing, wide_due, unsettled);
     for (pair, v) in &vr.held {
         e.put(&[pair.0.offset, pair.1.offset], "voidret.held", pair, v, &[]);
     }

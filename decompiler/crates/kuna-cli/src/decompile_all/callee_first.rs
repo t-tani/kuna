@@ -104,10 +104,14 @@ pub(crate) fn decompile_callee_first(
     };
     // (kuna `calleereginputs custom`) Each eligible callee's call sites, listed
     // while the graph is alive; decided after the first pass.
-    let custom_plan = match &graph {
-        Ok(graph) => super::custom_reg_callers::analyze(prog, graph, &args.binary, args.slice_pref()),
+    let mut custom_plan = match &graph {
+        Ok(graph) => super::custom_reg_callers::analyze(prog, graph, args),
         _ => super::custom_reg_callers::CustomRegPlan::empty(),
     };
+    // A selection knows the reads of its own functions only.
+    if !args.addrs.is_empty() || args.names.is_some() {
+        custom_plan.limit_to(targets.iter().map(|t| t.addr.get_offset()).collect());
+    }
     let previous_settling = std::mem::replace(&mut prog.arch_mut().kuna_settle_caller_reads, graph.is_ok());
     drop(graph);
     crate::kuna_allocrelease::after_analysis();
@@ -122,6 +126,12 @@ pub(crate) fn decompile_callee_first(
     let mut slots = ResultStore::new(targets.len());
     kuna_decomp::kuna_elemptr::start(prog.arch_mut(), true);
     prog.arch_mut().kuna_voidret = Default::default();
+    // (kuna `structmerge flow`) Summarize every decompile for the merge the
+    // convergence sweep applies.
+    prog.arch_mut().kuna_structflow = kuna_decomp::kuna_structflow::Ledger {
+        recording: prog.arch().struct_merge.flows(),
+        ..Default::default()
+    };
     let mut reads = VoidReads::default();
     for &(index, park) in &plan {
         let first = decompile_planned(prog, &targets[index], park, &base);
@@ -143,6 +153,7 @@ pub(crate) fn decompile_callee_first(
         custom_reg_round(prog, &custom_plan, &targets, &plan, &base, &mut slots);
     }
     converge_callee_first(prog, &targets, &plan, &base, &mut slots);
+    prog.arch_mut().kuna_structflow = Default::default();
     prog.arch_mut().kuna_callbacktype.recording = false;
     if let (Some(refs), Some(open)) = (&callback_refs, &open) {
         if prog.arch().callbacktype.is_on() {
@@ -154,7 +165,9 @@ pub(crate) fn decompile_callee_first(
     prog.arch_mut().kuna_gottailcall = Default::default();
     kuna_decomp::kuna_elemptr::stop(prog.arch_mut());
     let mut results: Vec<FuncResult> = slots.into_results();
-    if base.want_pointer_arguments {
+    if base.want_pointer_arguments && base.header_carries_types {
+        kuna_console::project::reconcile_export(&mut results);
+    } else if base.want_pointer_arguments {
         kuna_console::project::reconcile_pointer_arguments(&mut results);
     }
     results
@@ -166,14 +179,14 @@ pub(crate) fn decompile_callee_first(
 /// once the wrapper returns.
 const VOID_READ_ROUNDS: usize = 10;
 
-/// (kuna `voidret`) When each function was last decompiled, and when a redo
-/// last changed each function's recovered return, in decompiles counted from
-/// the start of the run.
+/// (kuna `voidret`) When each function was last decompiled, in decompiles
+/// counted from the start of the run, and the readers each redo that changed a
+/// function's recovered return may leave stale.
 #[derive(Default)]
 struct VoidReads {
     stamp: usize,
     stamp_of: BTreeMap<(i32, u64), usize>,
-    changed: BTreeMap<(i32, u64), usize>,
+    owed: kuna_decomp::kuna_voidret::Owed,
 }
 
 impl VoidReads {
@@ -206,7 +219,7 @@ impl VoidReads {
         for _ in 0..VOID_READ_ROUNDS {
             let mut redo = kuna_decomp::kuna_voidret::due(prog.arch_mut());
             redo.extend(kuna_decomp::kuna_voidret::withdrawals(prog.arch_mut()));
-            redo.extend(kuna_decomp::kuna_voidret::stale_readers(prog.arch(), &self.stamp_of, &self.changed));
+            redo.extend(kuna_decomp::kuna_voidret::stale_readers(prog.arch(), &self.stamp_of, &mut self.owed));
             if redo.is_empty() {
                 redo = kuna_decomp::kuna_gottailcall::due(prog.arch_mut());
             }
@@ -255,7 +268,7 @@ impl VoidReads {
                     kuna_decomp::kuna_narrowret::statement(prog.arch(), k).as_deref(),
                 )
             {
-                self.changed.insert(k, self.stamp);
+                self.owed.changed(prog.arch(), k, self.stamp, &self.stamp_of);
             }
         }
     }
@@ -348,8 +361,9 @@ fn caller_args_round(
 /// with the callee reads the first pass recorded, and decompile again every
 /// function the decision changes: each decided callee (now a parameter) together
 /// with all its callers (now an argument). A callee is admitted with its whole
-/// group, shortest first, within [`CALLER_ARGS_BUDGET_PCT`] of what the first
-/// pass printed (bodies of at most [`CALLEE_VOTE_MAX_LINES`] lines are free); a
+/// group, those whose every site writes in the call's own block first, then
+/// shortest first, within [`CALLER_ARGS_BUDGET_PCT`] of what the first pass
+/// printed (bodies of at most [`CALLEE_VOTE_MAX_LINES`] lines are free); a
 /// callee whose group does not fit states nothing, so a callee and its callers
 /// never disagree about the argument.
 fn custom_reg_round(
@@ -360,50 +374,68 @@ fn custom_reg_round(
     base: &kuna_console::project::DecompileOptions,
     slots: &mut ResultStore,
 ) {
-    let decision = super::custom_reg_callers::decide(prog, custom_plan);
-    if decision.is_empty() {
-        return;
-    }
-    let lines: BTreeMap<u64, usize> = plan
-        .iter()
-        .filter_map(|&(index, _)| vote_key(&targets[index]).map(|k| (k.1, slots.lines(index))))
-        .collect();
-    let charge = |members: &BTreeSet<u64>, admitted: &BTreeSet<u64>| -> usize {
-        members
-            .iter()
-            .filter(|m| !admitted.contains(m))
-            .filter_map(|m| lines.get(m).copied())
-            .filter(|&l| l > CALLEE_VOTE_MAX_LINES)
-            .sum()
-    };
-    let mut groups: Vec<(usize, u64, BTreeSet<u64>)> = decision
-        .groups()
-        .map(|(callee, members)| (charge(&members, &BTreeSet::new()), callee, members))
-        .collect();
-    groups.sort_unstable();
     let mut budget = slots.printed() * CALLER_ARGS_BUDGET_PCT / 100;
-    let mut admitted = BTreeSet::new();
-    let mut kept = BTreeSet::new();
-    for (_, callee, members) in groups {
-        let cost = charge(&members, &admitted);
-        if cost <= budget {
-            budget -= cost;
-            admitted.extend(members);
-            kept.insert(callee);
+    let mut keys: BTreeMap<u64, u16> = BTreeMap::new();
+    // (`usercall`) A second round decides a callee that only hands its EAX, ECX
+    // or EDX on to a callee the first round gave that register.
+    let rounds = if custom_plan.usercall() { CUSTOM_REG_ROUNDS } else { 1 };
+    for _ in 0..rounds {
+        let decision = super::custom_reg_callers::decide(prog, custom_plan);
+        if decision.is_empty() {
+            return;
         }
-    }
-    decision.install(prog, &kept);
-    for &(index, park) in plan {
-        if !vote_key(&targets[index]).is_some_and(|k| admitted.contains(&k.1)) {
-            continue;
+        let lines: BTreeMap<u64, usize> = plan
+            .iter()
+            .filter_map(|&(index, _)| vote_key(&targets[index]).map(|k| (k.1, slots.lines(index))))
+            .collect();
+        let charge = |members: &BTreeSet<u64>, admitted: &BTreeSet<u64>| -> usize {
+            members
+                .iter()
+                .filter(|m| !admitted.contains(m))
+                .filter_map(|m| lines.get(m).copied())
+                .filter(|&l| l > CALLEE_VOTE_MAX_LINES)
+                .sum()
+        };
+        // Groups whose every site writes in the call's own block go first, so the
+        // wider evidence only spends what they leave.
+        // (`usercall`) The callees `custom` alone decides go first, in its order.
+        let mut groups: Vec<(bool, bool, usize, u64, BTreeSet<u64>)> = decision
+            .groups()
+            .filter(|(callee, _, _, _)| !keys.contains_key(callee))
+            .map(|(callee, members, near, first)| (!first, !near, charge(&members, &BTreeSet::new()), callee, members))
+            .collect();
+        groups.sort_unstable();
+        let mut admitted = BTreeSet::new();
+        let mut kept = BTreeSet::new();
+        for (_, _, _, callee, members) in groups {
+            let cost = charge(&members, &admitted);
+            if cost <= budget {
+                budget -= cost;
+                admitted.extend(members);
+                kept.insert(callee);
+            }
         }
-        let again = decompile_planned(prog, &targets[index], park, base);
-        match slots.get(index) {
-            Some(first) if !kuna_console::project::redo_replaces(&first, &again) => {}
-            _ => slots.put(index, again),
+        if kept.is_empty() {
+            return;
+        }
+        keys.extend(kept.iter().filter_map(|&c| decision.key(c).map(|k| (c, k))));
+        super::custom_reg_callers::install(prog, &keys);
+        for &(index, park) in plan {
+            if !vote_key(&targets[index]).is_some_and(|k| admitted.contains(&k.1)) {
+                continue;
+            }
+            let again = decompile_planned(prog, &targets[index], park, base);
+            match slots.get(index) {
+                Some(first) if !kuna_console::project::redo_replaces(&first, &again) => {}
+                _ => slots.put(index, again),
+            }
         }
     }
 }
+
+/// (`usercall`) Decision rounds: the second takes the callees the first
+/// round's redos show handing a register on.
+const CUSTOM_REG_ROUNDS: usize = 2;
 
 /// (kuna `calleevote`) How many times the callers' statements are decided and
 /// the functions they name decompiled again: a forwarding wrapper passes on the
@@ -449,6 +481,14 @@ const STRUCT_SWEEP_MIN_LINES: usize = 2_000;
 /// made of pointer-class votes alone may spend on redos, apart from
 /// [`CALLEE_VOTE_BUDGET_PCT`], so it never takes a redo from a committed type.
 const CALLER_PTR_BUDGET_PCT: usize = 2;
+
+/// (kuna `structheadless`) The same for a statement new only in records read
+/// past their start, which `structheadless off` never makes: those redos never
+/// take one from a statement the binary would get without them. What this
+/// budget has left in a round then goes to the statements the other two
+/// declined, since the records also move what those queues hold. Under `off`
+/// there is no such budget.
+const HEADLESS_VOTE_BUDGET_PCT: usize = 2;
 
 /// (kuna `calleevote`) What redoing this function is charged: the lines its
 /// first decompile printed.
@@ -617,6 +657,8 @@ fn callee_vote_rounds(
     let printed = slots.printed();
     let mut budget = printed * CALLEE_VOTE_BUDGET_PCT / 100;
     let mut pointer_budget = printed * CALLER_PTR_BUDGET_PCT / 100;
+    let mut headless_budget =
+        if prog.arch().struct_headless.fires() { printed * HEADLESS_VOTE_BUDGET_PCT / 100 } else { 0 };
     let opening = budget;
     let mut spent = 0usize;
     let mut redone = 0usize;
@@ -649,8 +691,15 @@ fn callee_vote_rounds(
         let (pointers_only, queue): (Vec<_>, Vec<_>) = queue
             .into_iter()
             .partition(|(_, key)| caller_ptr && prog.arch().kuna_calleevote.pointers_only(*key));
+        let (headless_only, queue): (Vec<_>, Vec<_>) =
+            queue.into_iter().partition(|(_, key)| prog.arch().kuna_calleevote.headless_only(*key));
         let (mut admitted, mut declined) = admit_within_budget(queue, &mut budget, &mut spent);
         let (more, refused) = admit_within_budget(pointers_only, &mut pointer_budget, &mut spent);
+        admitted.extend(more);
+        declined.extend(refused);
+        let (more, refused) = admit_within_budget(headless_only, &mut headless_budget, &mut spent);
+        admitted.extend(more);
+        let (more, mut declined) = admit_within_budget(declined, &mut headless_budget, &mut spent);
         admitted.extend(more);
         declined.extend(refused);
         for (charge, key) in declined {
@@ -790,32 +839,92 @@ fn converge_callee_first(
     if prog.arch().protoorder == kuna_decomp::kuna_protoorder::ProtoOrderMode::Lock {
         return;
     }
-    let stale = kuna_console::project::superseded_struct_names(prog);
+    // (kuna `structmerge flow`) The records merged with the records of the
+    // values passed to them are as stale as a superseded one, and a union may
+    // supersede a record no flow reached.
+    let mut flowed = Vec::new();
+    if prog.arch().kuna_structflow.recording {
+        prog.arch_mut().kuna_structflow.recording = false;
+        flowed = kuna_decomp::kuna_structflow::decide(prog.arch_mut());
+    }
+    let mut stale = kuna_console::project::superseded_struct_names(prog);
+    if !flowed.is_empty() {
+        stale.extend(flowed);
+        stale.sort();
+        stale.dedup();
+    }
     if stale.is_empty() {
         return;
     }
+    let names = kuna_console::project::TypeNames::new(&stale);
     let naming: BTreeSet<usize> = plan
         .iter()
         .map(|&(index, _)| index)
-        .filter(|&index| slots.get(index).is_some_and(|r| kuna_console::project::names_any_type(&r, &stale)))
+        .filter(|&index| slots.get(index).is_some_and(|r| names.named_by(&r)))
         .collect();
     let queue = naming
         .iter()
         .filter_map(|&index| Some((slots.lines(index), vote_key(&targets[index])?)))
         .collect();
     let mut budget = (slots.printed() * STRUCT_SWEEP_BUDGET_PCT / 100).max(STRUCT_SWEEP_MIN_LINES);
-    let (admitted, _) = admit_within_budget(queue, &mut budget, &mut 0);
+    let mut spent = 0;
+    let (admitted, _) = admit_within_budget(queue, &mut budget, &mut spent);
+    if kuna_decomp::kuna_calleevote::trace() {
+        eprintln!(
+            "[structsweep] {} superseded, {} functions name one, {} redone, {spent} lines",
+            stale.len(),
+            naming.len(),
+            admitted.len()
+        );
+    }
+    // (kuna `structmerge flow`) A function the budget does not reach keeps its
+    // first body, so what it stated about its parameters and its return still
+    // holds for a caller redone against it; only a redone function's statement
+    // is forgotten. The merge names more records stale than supersession does,
+    // and a caller that lost an unredone callee's whole statement lost every
+    // parameter type it read from it.
+    let unredone = prog.arch().struct_merge.flows().then(|| {
+        let arch = prog.arch();
+        let keep = |k: &(i32, u64)| !admitted.contains(k);
+        let protos: Vec<_> =
+            arch.kuna_protoorder_types.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (*k, v.clone())).collect();
+        let rets: Vec<_> =
+            arch.kuna_callret_types.iter().filter(|(k, _)| keep(k)).map(|(k, v)| (*k, v.clone())).collect();
+        (protos, rets)
+    });
     kuna_decomp::kuna_protoorder::forget_statements_naming(prog.arch_mut(), &stale);
     kuna_decomp::kuna_calleevote::forget_statements_naming(prog.arch_mut(), &stale);
     kuna_decomp::kuna_callrettype::forget_statements_naming(prog.arch_mut(), &stale);
-    for &(index, park) in plan {
+    if let Some((protos, rets)) = unredone {
+        prog.arch_mut().kuna_protoorder_types.extend(protos);
+        prog.arch_mut().kuna_callret_types.extend(rets);
+    }
+    // (kuna `pltlocal`) A bound PLT stub has only its export's statement, which
+    // the forgetting above may have dropped: it is redone after every other
+    // function, once the export has stated again, and keeps its first decompile
+    // when the budget left the export out.
+    let planned: Vec<(usize, bool, Option<u64>)> = plan
+        .iter()
+        .map(|&(index, park)| {
+            let export = kuna_decomp::kuna_pltlocal::target_of(&prog.arch().plt_local, targets[index].addr.get_offset());
+            (index, park, export)
+        })
+        .collect();
+    let naming_at: BTreeSet<u64> = naming.iter().map(|&index| targets[index].addr.get_offset()).collect();
+    let mut redone = BTreeSet::new();
+    let stubs_last = planned.iter().filter(|p| p.2.is_none()).chain(planned.iter().filter(|p| p.2.is_some()));
+    for &(index, park, export) in stubs_last {
         let key = vote_key(&targets[index]);
         if !naming.contains(&index) || key.is_some_and(|k| !admitted.contains(&k)) {
+            continue;
+        }
+        if export.is_some_and(|e| naming_at.contains(&e) && !redone.contains(&e)) {
             continue;
         }
         let stated = key.and_then(|k| kuna_decomp::kuna_callrettype::statement(prog.arch(), k));
         let narrow = key.and_then(|k| kuna_decomp::kuna_narrowret::statement(prog.arch(), k));
         let again = decompile_planned(prog, &targets[index], park, base);
+        redone.insert(targets[index].addr.get_offset());
         let kept = key.is_none_or(|k| !narrow_changed(prog, k, narrow.as_deref()));
         if kept && slots.get(index).is_none_or(|first| kuna_console::project::redo_replaces(&first, &again)) {
             slots.put(index, again);

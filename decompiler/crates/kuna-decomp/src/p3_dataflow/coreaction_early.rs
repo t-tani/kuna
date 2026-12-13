@@ -123,6 +123,7 @@ impl Action for ActionStart {
         // gather / processing-start bookkeeping) is not in the merged tree.
         crate::p4_calls::kuna_x87emptyreturn::capture(data);
         crate::p4_calls::kuna_x87free::annotate(data);
+        crate::kuna_flagwidth::capture(data);
         0
     }
 }
@@ -405,13 +406,16 @@ impl Action for ActionHeritage {
         // first heritage (`kuna_repframecopy.rs`).
         crate::p3_dataflow::kuna_repframecopy::expand_all(data);
         crate::kuna_unoptimized::detect(data);
+        crate::kuna_framealign::record(data);
         crate::p8_structure::kuna_o0returns::record(data);
         crate::p8_structure::kuna_o0select::record(data);
         crate::p2_lift::kuna_o0switch::record(data);
         crate::p8_structure::kuna_o0jumps::record(data);
+        crate::p8_structure::kuna_o0gotos::record(data);
         // (kuna) Fold the x86-64 System V variadic register-save prologue
         // while the stack is not yet heritaged (`kuna_varargsave.rs`).
         crate::kuna_varargsave::fold(data);
+        crate::kuna_homespill::record(data);
         // (kuna) Repair any synthetic lowered-switch BRANCHIND whose input
         // heritage normalized away (see `kuna_repair_lowered_switch_inputs`).
         // A no-op unless a lowered-switch was installed this function, so it
@@ -575,6 +579,7 @@ impl Action for ActionVarnodeProps {
                         }
                     }
                     skip |= crate::kuna_stackalias::holds_store(data, vn);
+                    skip |= data.kuna_stack_scope_holds.contains(&vn);
                     skip |= def.is_some_and(|op| crate::p3_dataflow::kuna_volatileload::is_volatile(data, op));
                     if !skip {
                         data.vbank_mut()
@@ -611,10 +616,23 @@ impl Action for ActionVarnodeProps {
                         .is_some_and(|v| {
                             data.get_arch().litpool_const_contains(v.get_offset(), vn_size as u32)
                         });
+                // (kuna) A float sign or magnitude mask a logical operation
+                // reads is its constant whatever the policy; one too wide for
+                // a constant folds slice by slice (`kuna_signmask`). A range
+                // marked volatile is read every time.
+                let signmask = is_read_only && !is_external_ref && !is_written && !is_volatile;
+                let signmask_fold =
+                    signmask && !cachereadonly && crate::p3_dataflow::kuna_signmask::folds(data, vn);
+                if signmask
+                    && vn_size > 8
+                    && crate::p3_dataflow::kuna_signmask::fold_slices(data, vn)
+                {
+                    self.base.count += 1;
+                }
                 // A loader-resolved external reference's symbolic identity
                 // outranks every policy for folding its on-disk bytes.
                 if !is_external_ref
-                    && (cachereadonly || dynreloc_fold || litpool_fold)
+                    && (cachereadonly || dynreloc_fold || litpool_fold || signmask_fold)
                     && is_read_only
                 {
                     if data.fillin_read_only(vn).unwrap_or(false) {

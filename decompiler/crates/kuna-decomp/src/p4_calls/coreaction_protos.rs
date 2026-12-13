@@ -117,7 +117,7 @@ fn exact_indirect_target_slot(
 ///
 /// The flag says the slot was read through the call's own instruction
 /// ([`crate::p4_calls::kuna_slotargs`]).
-fn indirect_target_slot(
+pub(super) fn indirect_target_slot(
     data: &Funcdata,
     call_op: crate::context::OpId,
 ) -> Option<(Address, int4, bool)> {
@@ -491,7 +491,6 @@ impl Action for ActionDefaultParams {
         // borrow the architecture's declared-callee map / type factory / space
         // manager while `data`'s call specs are mutated.
         let arch = data.get_arch().clone();
-        let default_fp = arch.default_fp().cloned();
         let witness_tables = crate::kuna_valuewitness::tables(&arch);
         let mut ordered: Option<Vec<crate::context::OpId>> = None;
         let size = data.num_calls();
@@ -580,57 +579,14 @@ impl Action for ActionDefaultParams {
                 } else if custom_output_only.is_some() {
                     None
                 } else {
-                    match (callee_pieces, default_fp.clone(), arch.types()) {
-                        (Some(pieces), Some(dfp), Some(types)) => {
-                            let mut fp = crate::fspec::FuncProto::new();
-                            // The host-declared model wins over defaultfp when
-                            // present (Phase 3); a declaration that names none
-                            // follows the image's float convention.
-                            let seed_model = callee_model
-                                .or_else(|| {
-                                    // The parked declaration's own name is data the
-                                    // declaration carries, not the callee's symbol.
-                                    crate::kuna_armfloatreturn::declared_helper_model(&arch, &pieces.name).or_else(|| {
-                                        crate::kuna_armfloatreturn::declared_callee_helper_model(
-                                            &arch,
-                                            crate::kuna_roles::of_call(&arch, data.get_call_specs(i)).arm_base_pcs_helper,
-                                        )
-                                    })
-                                })
-                                .or_else(|| crate::kuna_typedcallabi::undeclared_model(&arch, &pieces))
-                                .or_else(|| {
-                                    crate::kuna_armfloatreturn::helper_model(
-                                        &arch,
-                                        crate::kuna_armfloatreturn::base_pcs_helper(&pieces.name),
-                                    )
-                                })
-                                .unwrap_or(dfp);
-                            match fp.seed_locked_from_pieces(
-                                &pieces,
-                                seed_model,
-                                void_ty.clone(),
-                                types,
-                                arch.manage(),
-                            ) {
-                                // (kuna) `calleeprotostack`: a locked parameter
-                                // list under a model that leaves its extrapop
-                                // unknown states how much the callee pops.  See
-                                // [`crate::p4_calls::kuna_calleeprotostack`].
-                                Ok(()) => {
-                                    crate::p4_calls::kuna_calleeprotostack::resolve_declared_extra_pop(
-                                        &mut fp,
-                                    );
-                                    let op = data.get_call_specs(i).get_op();
-                                    (!own_slot || crate::p4_calls::kuna_slotargs::backed(data, op, &fp))
-                                        .then(|| Rc::new(fp))
-                                }
-                                // The callee storage assignment hit an un-ported boundary: fall
-                                // back to the default-model recovery for this call site.
-                                Err(_) => None,
-                            }
-                        }
-                        _ => None,
-                    }
+                    // The host-declared model wins over defaultfp when present
+                    // (Phase 3); a storage assignment that fails falls back to
+                    // the default-model recovery for this call site.
+                    callee_pieces.and_then(|pieces| {
+                        let fp = crate::p4_calls::kuna_slotdeindirect::seed(data, i, &pieces, callee_model)?;
+                        let op = data.get_call_specs(i).get_op();
+                        (!own_slot || crate::p4_calls::kuna_slotargs::backed(data, op, &fp)).then(|| Rc::new(fp))
+                    })
                 };
                 match callee_proto {
                     Some(calleeproto) => {
@@ -681,16 +637,20 @@ impl Action for ActionDefaultParams {
                         }
                     }
                 }
+                crate::p4_calls::kuna_slotdeindirect::note_backing(data, i);
                 // C++ `fc->copy(otherfunc->getFuncProto())` carries the callee's
                 // own extrapop, which `option extrapop <n> <name>` may have set.
                 if has_funcdata {
                     if let Some(expop) = arch.query_function_extra_pop(data.get_call_specs(i).get_entry_address()) {
-                        data.get_call_specs_mut(i).proto_mut().set_extra_pop(expop);
+                        arch.apply_function_extra_pop(data.get_call_specs_mut(i).proto_mut(), expop);
                     }
                 }
             } else if arch.callee_proto_model(data.get_call_specs(i).get_entry_address()).is_some() {
+                let evidence = crate::p4_calls::kuna_calleepurge::PopEvidence::of_call(data.get_call_specs(i));
                 crate::p4_calls::kuna_calleeprotostack::resolve_declared_extra_pop(
                     data.get_call_specs_mut(i).proto_mut(),
+                    evidence,
+                    true,
                 );
             }
             if let Err(error) = crate::kuna_callmechanisms::apply_return(data, i) {
@@ -698,6 +658,9 @@ impl Action for ActionDefaultParams {
                 return 0;
             }
         }
+        // (kuna) `calleeprotostack`: a pop callee evidence gave a declared
+        // callee stays only where every pop in the function is then exact.
+        crate::p4_calls::kuna_calleeprotostack::settle_declared_pops(data);
         // (kuna) `msvcbyval`: size an MSVC `__cdecl` import's by-value class at
         // each call, now that every call's pop is known.  See
         // [`crate::p4_calls::kuna_msvcbyval`].
@@ -781,14 +744,17 @@ impl Action for ActionExtraPopSetup {
         let sb_addr = Address::new(point_space, point.offset);
         let sb_size = point.size as int4;
 
+        // (kuna) See [`crate::p4_calls::kuna_hostpop`].
+        crate::p4_calls::kuna_hostpop::settle_all(data);
         let exact = crate::p4_calls::kuna_calleepurge::every_pop_settled(data);
-        let defer = crate::p4_calls::kuna_declaredpop::allowed(data, exact);
+        let proven = crate::p4_calls::kuna_calleepurge::every_pop_proven(data);
+        let defer = crate::p4_calls::kuna_declaredpop::allowed(data, proven);
         for i in 0..data.num_calls() {
             let mut extrapop = data.get_call_specs(i).get_extra_pop();
             if extrapop == EXTRAPOP_UNKNOWN && exact {
                 // (kuna) A pop the callee's own returns prove; see
                 // [`crate::p4_calls::kuna_calleepurge`].
-                if let Some(ep) = data.get_call_specs(i).callee_purge() {
+                if let Some(ep) = crate::p4_calls::kuna_calleepurge::PopEvidence::of_call(data.get_call_specs(i)).extra_pop() {
                     data.get_call_specs_mut(i).proto_mut().set_extra_pop(ep);
                     extrapop = ep;
                 }
@@ -796,8 +762,11 @@ impl Action for ActionExtraPopSetup {
             if extrapop == 0 {
                 continue;
             }
-            // (kuna) See [`crate::p4_calls::kuna_declaredpop`].
-            if crate::p4_calls::kuna_declaredpop::deferred(data, i, defer) {
+            // (kuna) See [`crate::p4_calls::kuna_declaredpop`] and
+            // [`crate::p4_calls::kuna_hostpop`].
+            if crate::p4_calls::kuna_declaredpop::deferred(data, i, defer)
+                || crate::p4_calls::kuna_hostpop::unconfirmed(data.get_call_specs(i))
+            {
                 extrapop = EXTRAPOP_UNKNOWN;
             }
             let fc_op = data.get_call_specs(i).get_op();
@@ -1199,6 +1168,7 @@ impl Action for ActionFuncLink {
         crate::p4_calls::kuna_voidret::plant(data);
         crate::kuna_retcallhalf::plant(data);
         crate::kuna_floatreg::note_float_pairs(data);
+        crate::p4_calls::kuna_vfpcorepair::note_moves(data);
         0
     }
 }
@@ -1285,7 +1255,11 @@ impl Action for ActionParamDouble {
         }
         Some(Box::new(ActionParamDouble { base: self.base.clone() }))
     }
-    fn apply(&mut self, _data: &mut Funcdata, _ctx: &mut ActionContext) -> ApplyResult {
+    fn apply(&mut self, data: &mut Funcdata, _ctx: &mut ActionContext) -> ApplyResult {
+        // (kuna) `varargstale`: both arms below, for the variadic tail of a
+        // locked call in a function whose every pop is exact.
+        self.base.count += crate::p4_calls::kuna_varargstale::split_tail_pieces(data);
+        self.base.count += crate::p4_calls::kuna_varargstale::join_tail_halves(data);
         // C++ coreaction.cc:1641 — ActionParamDouble::apply. Over each call spec:
         //   - when fc->isInputActive(): walk active trials; for a checked,
         //     stack-relative, PIECE-written trial, splitTrial + reorder op inputs
@@ -1302,6 +1276,7 @@ impl Action for ActionParamDouble {
         // `Funcdata::funcp` (the empty `context::FuncProto` placeholder, not the
         // real `fspec::FuncProto`).  Deferred (count stays 0).  `isDoublePrecisOn`
         // IS realized on `Funcdata` but is only a guard for the stubbed work.
+        // Only the kuna arm above runs.
         0
     }
 }
@@ -1412,9 +1387,19 @@ impl Action for ActionActiveParam {
         // C++ coreaction.cc:1769 — ActionActiveParam::apply: per sub-function, run
         // input-parameter recovery over its active trials.
         use crate::funcdata_callsite::{build_input_from_trials, final_input_check};
+        // (kuna `tailmerge`) A merged tail call's trials, before one verdict
+        // over the join drops an argument only some paths pass.
+        crate::p8_structure::kuna_tailmerge::keep_apart_dropped_trials(data);
         // aliascheck.gather(&data, getStackSpace(), true): deferred local-alias
         // checker for the spacebase-parameter branch.
         let mut aliascheck = data.build_alias_checker_deferred();
+        // (kuna deobf) A recovered body may ask for its input trials to be
+        // judged by their data flow alone.
+        if data.kuna_body().policy.inputs_by_dataflow {
+            if let Some(c) = aliascheck.as_mut() {
+                c.assume_no_pointers();
+            }
+        }
         let mut held = crate::p4_calls::kuna_calleestackargs::Contenders::default();
         let manager_rc = data.get_arch().manage.clone();
         // (kuna) `calleearityfwd`: call sites that finalize with an empty argument
@@ -1436,6 +1421,9 @@ impl Action for ActionActiveParam {
         // (kuna) `calleereadarg`: call sites whose callee reads a register the
         // caller's scoring refused.
         let mut pending_read = Vec::new();
+        // (kuna) `importtestedarg`: calls to an undeclared import whose caller
+        // also tests a register it passes.
+        let mut pending_import = Vec::new();
 
         // INDEX-BASED (CORRECTION-7 #3): keep the call specs ON `data.qlst` so
         // each sub-function's input-trial ancestor walk can look up the *other*
@@ -1524,6 +1512,7 @@ impl Action for ActionActiveParam {
                 // (kuna) `calleefilledarg`: an unfilled register the callee
                 // loads itself is no slot, and ends no argument list.
                 crate::p4_calls::kuna_calleefilledarg::mark(&mut fc, data);
+                crate::p4_calls::kuna_copiedconst::mark(&mut fc);
                 let written = crate::kuna_armfloatargs::written_inputs(&fc, data);
                 // resolveModel(activeinput) + deriveInputMap(activeinput): resolve
                 // the model and fill in the trial → parameter map.
@@ -1533,6 +1522,7 @@ impl Action for ActionActiveParam {
                 // arguments are arguments whatever the positional rules made
                 // of the gap in front of them.
                 crate::p4_calls::kuna_formattail::keep_declared_trials(&mut fc);
+                crate::p4_calls::kuna_wholeinputarg::widen(&mut fc, data);
                 let fixup = build_input_from_trials(&mut fc, data);
                 if let Some(p) = fixup.rescue {
                     pending_rescue.push(p);
@@ -1548,6 +1538,9 @@ impl Action for ActionActiveParam {
                 }
                 if let Some(p) = fixup.read_arg {
                     pending_read.push(p);
+                }
+                if let Some(p) = fixup.import_arg {
+                    pending_import.push(p);
                 }
                 fc.clear_active_input();
                 data.restore_call_specs_at(idx, fc);
@@ -1572,6 +1565,9 @@ impl Action for ActionActiveParam {
         // (kuna) `calleereadarg`: after every rule that settles a list from the
         // trials, so it only ever adds the registers the callee reads.
         crate::p4_calls::kuna_calleereadarg::extend_pending(data, &pending_read);
+        // (kuna) `importtestedarg`: then an undeclared import's tested arguments,
+        // which no callee body speaks for.
+        crate::p4_calls::kuna_importtestedarg::extend_pending(data, &pending_import);
         // (kuna) `passthrough`: last of all, so it only ever adds to a final list.
         crate::p4_calls::kuna_passthrough::extend_pending(data, &pending_pass);
         // (kuna) `dynstackargs`: a call the runtime-sized stack reaches has no
@@ -1647,6 +1643,7 @@ impl Action for ActionActiveReturn {
             let trialvn = check_output_trial_use(fc, data);
             let _ = fc.derive_output_map_self(&manager_rc);
             build_output_from_trials(fc, data, &trialvn);
+            crate::p4_calls::kuna_passthrough::return_result_directly(data, fc.get_op());
             crate::kuna_narrowret::narrow_call_output(data, fc, &callees);
             fc.clear_active_output();
             self.base.count += 1;
@@ -1947,6 +1944,7 @@ impl Action for ActionReturnRecovery {
             }
         }
 
+        crate::p4_calls::kuna_epiloguepop::note_pops(data, &mut active, &return_ops);
         crate::p4_calls::kuna_voidret::score_forced(data, &mut active, &return_ops, maxancestor);
         crate::p4_calls::kuna_condexeret::end_pass(&mut active, cond_failed);
         active.finish_pass();
@@ -1957,10 +1955,14 @@ impl Action for ActionReturnRecovery {
         if active.is_fully_checked() {
             crate::p4_calls::kuna_zerocallregs::drop_epilogue_zeros(data, &mut active, &return_ops);
             crate::p4_calls::kuna_passthrough::keep_tail_return_whole(data, &mut active);
+            crate::kuna_retcallhalf::drop_stray_second(data, &mut active, &return_ops);
             crate::p4_calls::kuna_zerofillreturn::drop_zero_fill(data, &mut active, &return_ops);
             crate::kuna_armfloatreturn::narrow_returns(data, &mut active);
+            crate::p4_calls::kuna_floatlane::narrow_returns(data, &mut active, &return_ops);
             crate::kuna_retsysreg::drop_set_aside(data, &mut active, &return_ops);
             crate::p4_calls::kuna_x87emptyreturn::drop_empty(data, &mut active, &return_ops);
+            crate::p4_calls::kuna_quotientreturn::drop_quotient(data, &mut active, &return_ops);
+            crate::p4_calls::kuna_epiloguepop::yield_to_other_class(data, &mut active);
             let own_input = crate::kuna_retcallhalf::accept(data, &mut active, &return_ops);
             crate::p4_calls::kuna_callwide::retain_pair(data, &mut active, &return_ops);
             crate::kuna_bejoin::keep_proven_pair(data, &mut active, &return_ops);
@@ -1972,6 +1974,7 @@ impl Action for ActionReturnRecovery {
             }
             let handed_back =
                 whole_pair.is_none() && crate::p4_calls::kuna_bejoinpass::settle_return(data, &mut active, &return_ops);
+            crate::p4_calls::kuna_passthrough::recover_declared_result(data, &mut active, &return_ops);
             let manager_rc = data.get_arch().manage.clone();
             let _ = data.get_func_proto().derive_output_map(&mut active, &manager_rc);
             crate::p4_calls::kuna_voidret::whole_or_none(data, &mut active);
@@ -2139,6 +2142,8 @@ impl Action for ActionInputPrototype {
                     triallist.push(vn);
                 }
             }
+            crate::kuna_homespill::mark(data, &mut active);
+            crate::kuna_varargsave::mark_named(data, &mut active);
             crate::kuna_armfloatargs::mark_own_reads(&mut active, data);
             let manager = data.get_arch().manage.clone();
             let _ = data.get_func_proto_mut().resolve_model(&active);

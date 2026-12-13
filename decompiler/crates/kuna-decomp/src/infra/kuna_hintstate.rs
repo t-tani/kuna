@@ -128,6 +128,8 @@ pub struct ProtoTypes {
     pub vararg_tail: Vec<Addr>,
     pub reads: Vec<Loc>,
     pub passes: Vec<Loc>,
+    pub priors: Vec<(Loc, TypeDef)>,
+    pub made: Vec<bool>,
 }
 
 /// `kuna_callrettype::StatedReturn`.
@@ -135,6 +137,7 @@ pub struct ProtoTypes {
 pub struct StatedRet {
     pub at: Loc,
     pub ty: TypeDef,
+    pub made: bool,
 }
 
 /// `kuna_narrowret::NarrowReturn`.
@@ -201,6 +204,7 @@ pub struct VoidRet {
     #[serde(with = "pairs")]
     pub wide: BTreeMap<Addr, Loc>,
     pub wide_due: BTreeSet<Addr>,
+    pub unsettled: BTreeSet<Addr>,
 }
 
 /// `kuna_elemptr::Obj`: a global or a table, by its address (the ledger keeps

@@ -16,8 +16,10 @@
 //! an integer op computes with the value, it is stored, pieced or handed on
 //! outside a float register, it is read from or written to a global, or it is
 //! loaded through a pointer the function also moves integers through at that
-//! width. It is refused where the value is one of the function's own inputs,
-//! whose type its callers decide: `float pass(float x) { return x; }` called as
+//! width. A value only reloaded from frame memory that holds floats is the one
+//! frame load not refused (`kuna_framereload`). It is refused where the value
+//! is one of the function's own inputs, whose type its callers decide:
+//! `float pass(float x) { return x; }` called as
 //! `pass(p[1])` of an `int *` would print a conversion by value where the binary
 //! hands the bits on. It is refused where the value is handed to a call whose
 //! parameter no declaration or recovery makes a float, or is the result of a call
@@ -96,7 +98,7 @@ pub(crate) fn float_input_vote(data: &Funcdata, vn: VarnodeId, ct: &Rc<Datatype>
 /// return, a store through a pointer the function also moves integers through,
 /// a global that is not declared a float of its width -- is evidence the vote
 /// loses to.
-fn only_moved_as_a_float(data: &Funcdata, vn: VarnodeId) -> bool {
+pub(crate) fn only_moved_as_a_float(data: &Funcdata, vn: VarnodeId) -> bool {
     let family = crate::kuna_protoorder::value_family(data, vn);
     if family.len() >= 128 {
         return false;
@@ -723,11 +725,41 @@ fn refuses(data: &Funcdata, vn: VarnodeId, float: &Rc<Datatype>, jump: Option<cr
         return !spells(data, vn);
     }
     let family = crate::kuna_protoorder::value_family(data, vn);
-    family.iter().any(|&v| data.vbank().get(v).is_some_and(|n| n.is_input()))
-        || crate::kuna_protoorder::input_refuses(data, vn, float)
+    let refused = family.iter().any(|&v| data.vbank().get(v).is_some_and(|n| n.is_input()))
+        || (crate::kuna_protoorder::signed_refuses(data, vn, float)
+            && !crate::kuna_framereload::reloaded_float(data, &family))
         || family.iter().any(|&v| crosses_a_call_as_other_than_a_float(data, v, jump))
         || family.iter().any(|&v| loaded_beside_integers(data, v))
-        || !spells_exactly(data, vn)
+        || !spells_exactly(data, vn);
+    refused || signed_operand_refuses(data, &family, float, jump, 0)
+}
+
+/// Does the value a member of `family` flips or clears the sign bit of
+/// ([`crate::kuna_protoorder::sign_manipulation`]) refuse the float? The
+/// float the vote gives the result reaches it through the mask.
+fn signed_operand_refuses(
+    data: &Funcdata,
+    family: &[VarnodeId],
+    float: &Rc<Datatype>,
+    jump: Option<crate::context::OpId>,
+    depth: u32,
+) -> bool {
+    family.iter().any(|&v| {
+        let Some(def) = data.vbank().get(v).and_then(|n| n.get_def()) else { return false };
+        if !crate::kuna_protoorder::sign_manipulation(data, def) {
+            return false;
+        }
+        let Some(x) = data.obank().get(def).and_then(|o| o.get_in(0)) else { return true };
+        if depth >= 4 || data.vbank().get(x).is_some_and(|n| n.is_constant()) {
+            return true;
+        }
+        let inner = crate::kuna_protoorder::value_family(data, x);
+        inner.iter().any(|&w| data.vbank().get(w).is_some_and(|n| n.is_input()))
+            || crate::kuna_protoorder::signed_refuses(data, x, float)
+            || inner.iter().any(|&w| crosses_a_call_as_other_than_a_float(data, w, jump))
+            || inner.iter().any(|&w| loaded_beside_integers(data, w))
+            || signed_operand_refuses(data, &inner, float, jump, depth + 1)
+    })
 }
 
 /// `vn` and every other value a live RETURN hands back in a slot `vn` is

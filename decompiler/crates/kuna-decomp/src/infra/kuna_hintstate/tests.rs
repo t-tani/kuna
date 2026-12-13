@@ -166,9 +166,11 @@ fn populate(arch: &mut Architecture) {
             vararg_tail: vec![rsi.clone()],
             reads: vec![(rdi.clone(), 8)],
             passes: vec![(rsi.clone(), 8)],
+            priors: vec![(rdi.clone(), 8, ptr(&arch, Rc::clone(&const_char)))],
+            made: vec![false, true, false, false, false, false],
         }),
     );
-    arch.kuna_callret_types.insert(f2, Rc::new(StatedReturn { addr: rax.clone(), size: 8, ct: ptr(&arch, Rc::clone(&list)) }));
+    arch.kuna_callret_types.insert(f2, Rc::new(StatedReturn { addr: rax.clone(), size: 8, ct: ptr(&arch, Rc::clone(&list)), made: true }));
     arch.kuna_callret_refused.insert((f3, f2));
     arch.kuna_narrowret.insert(f3, Rc::new(NarrowReturn { addr: rax.clone(), size: 1, ct: Some(base(&arch, 1, type_metatype::TYPE_BOOL)) }));
     arch.kuna_narrowret.insert(f1, Rc::new(NarrowReturn { addr: rax.clone(), size: 4, ct: None }));
@@ -282,7 +284,7 @@ fn what_cannot_cross_is_dropped_reported_and_destroyed() {
     let rax = addr(&a, REG, 0);
     // An entry typed with a partial structure has no definition. (A pointer
     // to one is built on its stripped form, which has.)
-    a.kuna_callret_types.insert(f4, Rc::new(StatedReturn { addr: rax.clone(), size: 4, ct: Rc::clone(&partial) }));
+    a.kuna_callret_types.insert(f4, Rc::new(StatedReturn { addr: rax.clone(), size: 4, ct: Rc::clone(&partial), made: false }));
     // A structure with such a member is dropped, and so is a structure
     // pointing at it and every entry naming either.
     let bad = mint(&a, 3, 16, vec![(0, Rc::clone(&partial))], &[]);
@@ -330,7 +332,7 @@ fn a_named_type_the_load_did_not_create_cannot_cross() {
     let late = a.types().get_type_struct("PEB").unwrap();
     let f6 = key(&a, RAM, 0x6000);
     let rax = addr(&a, REG, 0);
-    a.kuna_callret_types.insert(f6, Rc::new(StatedReturn { addr: rax, size: 8, ct: ptr(&a, late) }));
+    a.kuna_callret_types.insert(f6, Rc::new(StatedReturn { addr: rax, size: 8, ct: ptr(&a, late), made: false }));
     let drops = normalize(&mut a);
     assert_eq!(drops.len(), 1, "{drops:?}");
     assert_eq!((drops[0].store.as_str(), drops[0].key.as_str()), ("callret", "ram:0x6000"));

@@ -731,6 +731,11 @@ fn base_explicit(data: &Funcdata, vn: crate::context::VarnodeId, mut maxref: int
     };
     {
         let dop = data.obank().get(def).expect("baseExplicit: stale def");
+        if crate::p3_dataflow::kuna_stackalloc::is_scoped_allocation(data, def)
+            || crate::p3_dataflow::kuna_stackalloc::is_scoped_address_capture(data, def)
+        {
+            return -1;
+        }
         if dop.is_marker() {
             return -1;
         }
@@ -1136,6 +1141,7 @@ impl Action for ActionMarkImplied {
         let mut count = 0;
         let stores = StoreBlocks::new(data);
         let memory_ops = crate::kuna_memoryguard::memory_ops(data);
+        let copies = store_copies(data);
         // C++ iterates beginLoc()..endLoc(); iter_loc() is the loc-set order.
         let seeds: Vec<crate::context::VarnodeId> = data.vbank().iter_loc().collect();
         for (i, seed) in seeds.into_iter().enumerate() {
@@ -1158,7 +1164,7 @@ impl Action for ActionMarkImplied {
                 if idx == descs.len() {
                     // All descendants traced -> classify vncur.
                     count += 1; // will be marked explicit or implied
-                    if check_implied_cover(&mut *data, vncur, &stores, &memory_ops) {
+                    if check_implied_cover(&mut *data, vncur, &stores, &memory_ops, &copies) {
                         // Merge::markImplied — the input cover-dirtying is
                         // load-bearing: Cover::rebuild walks forward through
                         // implied consumers, so an operand's Cover only grows to
@@ -1225,6 +1231,19 @@ impl StoreBlocks {
         }
         out
     }
+}
+
+/// (kuna heaprodatastring) The live builtin copies that stand for STOREs.
+fn store_copies(data: &Funcdata) -> Vec<crate::context::OpId> {
+    use crate::op::pcodeop_addlflags::kuna_storecopy;
+    data.obank()
+        .iter_code(OpCode::CPUI_CALLOTHER)
+        .filter(|&op| {
+            data.obank()
+                .get(op)
+                .is_some_and(|o| !o.is_dead() && o.get_addlflags() & kuna_storecopy != 0)
+        })
+        .collect()
 }
 
 /// The `(block_index, CoverPoint)` of `op`, the pair `Cover::contain` keys on
@@ -1487,6 +1506,7 @@ fn check_implied_cover(
     vn: crate::context::VarnodeId,
     stores: &StoreBlocks,
     memory_ops: &[crate::context::OpId],
+    copies: &[crate::context::OpId],
 ) -> bool {
     let def = match data.vbank().get(vn).and_then(|v| v.get_def()) {
         Some(d) => d,
@@ -1560,6 +1580,26 @@ fn check_implied_cover(
                             return false;
                         }
                     }
+                }
+            }
+        }
+        // (kuna heaprodatastring) a builtin copy that replaced STOREs is
+        // checked as they were: its destination pointer and length.
+        for &copy in copies {
+            let (blk, point) = op_cover_pair(data, copy);
+            let crosses = data
+                .vbank()
+                .get(vn)
+                .and_then(|v| v.cover())
+                .is_some_and(|c| c.contain(blk, point, 2));
+            let Some(cop) = data.obank().get(copy).filter(|o| crosses && !o.is_dead()) else {
+                continue;
+            };
+            let len = cop.get_in(3).and_then(|v| data.vbank().get(v)).map_or(1, |v| v.get_offset() as i128);
+            let span = AliasSpan { w1: len.max(1), w2: load_size.max(1) as i128, scale: 1 };
+            if let (Some(dp), Some(lp)) = (cop.get_in(1), load_ptr) {
+                if is_possible_alias(data, dp, lp, span, 2) {
+                    return false;
                 }
             }
         }
@@ -1953,8 +1993,11 @@ impl Action for ActionMergeType {
         // Drive `Merge::merge_by_datatype` over the loc-ordered Varnode slice
         // (`beginLoc()..endLoc()`) via the persistent `covermerge`.
         let range: Vec<crate::context::VarnodeId> = data.vbank().iter_loc().collect();
+        let policy = data.get_arch().type_merge;
+        let slots = policy == crate::kuna_typemerge::TypeMerge::Evident
+            && crate::p3_dataflow::kuna_unoptimized::is_unoptimized(data);
         data.with_covermerge(|merge, data| {
-            let _ = merge.merge_by_datatype(data, &range);
+            let _ = merge.merge_by_datatype_as(data, &range, policy, slots);
         });
         0
     }
@@ -2307,6 +2350,37 @@ fn kuna_qualify_global_name(
     out
 }
 
+/// (kuna) The name a global Symbol prints under in `data`'s body: its
+/// [`kuna_qualify_global_name`] spelling, or its whole path when that shorter
+/// spelling is a keyword, a type name, or a spelling another mapped symbol
+/// could print under, so one spelling names one object across an output.
+pub(crate) fn kuna_global_print_name(data: &Funcdata, base: &str, scope_path: &[String]) -> String {
+    let func_ns_path = kuna_function_namespace_path(data.get_display_name());
+    let name_used = |nm: &str| data.get_scope_local().is_some_and(|lm| lm.local_name_used(nm));
+    let depth = crate::kuna_namespaces::resolution_depth(base, scope_path, &func_ns_path, &|nm, _| name_used(nm));
+    if depth >= scope_path.len() {
+        return kuna_qualify_global_name(base, scope_path, &func_ns_path, &name_used);
+    }
+    let shown = &scope_path[..depth];
+    let arch = data.get_arch();
+    let ambiguous = (depth == 0
+        && (crate::kuna_namespaces::keyword(base)
+            || arch.types().is_some_and(|t| t.find_by_name(base).ok().flatten().is_some())))
+        || arch.global_name_scope().is_some_and(|globals| {
+            globals.scope_paths_named(base).any(|path| path != scope_path && path.starts_with(shown))
+        });
+    if !ambiguous {
+        return kuna_qualify_global_name(base, scope_path, &func_ns_path, &name_used);
+    }
+    let mut out = String::new();
+    for scope in scope_path.iter().rev() {
+        out.push_str(scope);
+        out.push_str("::");
+    }
+    out.push_str(base);
+    out
+}
+
 /// The current function's namespace path (outermost first, global excluded), parsed
 /// from its `::`-qualified display name — `a::b::assign_vals` -> `["a","b"]`, a bare
 /// `main` -> `[]`.  This stands in for the `curscope` (the function's local scope)
@@ -2628,6 +2702,7 @@ fn name_local_highs_angr(data: &mut Funcdata) {
     // (C++ `ProtoStoreSymbol::setInput` did this at recovery time; the kuna
     // `ProtoStoreInternal` does not, so it is done here before the walk).
     data.link_proto_params();
+    crate::kuna_paramareaslot::map(data);
 
     // C++ `ActionNameVars::apply` (coreaction.cc:3065) opens with
     // `getScopeLocal()->recoverNameRecommendationsForSymbols()`.  Its
@@ -3076,12 +3151,7 @@ fn name_local_highs_angr(data: &mut Funcdata) {
                 // name collides with a local/parameter gets a `::` prefix; a Symbol in
                 // a namespace gets its `ns::` path.  Non-colliding globals are
                 // unchanged (`scope_path` empty and no local collision -> bare name).
-                let func_ns_path = kuna_function_namespace_path(data.get_display_name());
-                let name_used = |nm: &str| {
-                    data.get_scope_local().map(|lm| lm.local_name_used(nm)).unwrap_or(false)
-                };
-                let qualified =
-                    kuna_qualify_global_name(&sym_name, &scope_path, &func_ns_path, &name_used);
+                let qualified = kuna_global_print_name(data, &sym_name, &scope_path);
                 if let Some(h) = data.high_bank_mut().get_mut(high) {
                     h.set_kuna_name(qualified);
                     h.set_symbol_offset(sym_off);
